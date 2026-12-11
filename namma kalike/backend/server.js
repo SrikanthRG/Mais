@@ -67,6 +67,15 @@ db.exec(`
     status TEXT NOT NULL CHECK (status IN ('Present', 'Late', 'Absent', 'Excused')),
     remarks TEXT NOT NULL DEFAULT ''
   );
+  CREATE TABLE IF NOT EXISTS lecturer_attendance (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    lecturer_id TEXT NOT NULL REFERENCES accounts(id),
+    attendance_date TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('Present', 'Late', 'Absent', 'Excused')),
+    remarks TEXT NOT NULL DEFAULT '',
+    recorded_by TEXT NOT NULL REFERENCES accounts(id),
+    UNIQUE (lecturer_id, attendance_date)
+  );
   CREATE TABLE IF NOT EXISTS marks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     student_id TEXT NOT NULL REFERENCES accounts(id),
@@ -144,6 +153,16 @@ db.exec(`
     storage_path TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
   );
+  CREATE TABLE IF NOT EXISTS course_registrations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    highest_qualification TEXT NOT NULL,
+    email TEXT NOT NULL,
+    department TEXT NOT NULL,
+    marks_or_cgpa TEXT,
+    status TEXT NOT NULL DEFAULT 'Pending',
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
   CREATE TABLE IF NOT EXISTS demo_seed_state (
     seed_key TEXT PRIMARY KEY,
     seeded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -185,6 +204,7 @@ ensureColumn('marks', 'course_id', 'TEXT REFERENCES curriculum_courses(course_id
 ensureColumn('registrations', 'course_id', 'TEXT REFERENCES curriculum_courses(course_id)');
 ensureColumn('registrations', 'lecturer_id', 'TEXT REFERENCES accounts(id)');
 ensureColumn('file_submissions', 'storage_path', 'TEXT');
+ensureColumn('course_registrations', 'marks_or_cgpa', 'TEXT');
 
 const deduplicateRecords = db.transaction(() => {
   db.exec(`
@@ -335,6 +355,89 @@ const deduplicateRecords = db.transaction(() => {
   `);
 });
 deduplicateRecords();
+
+function formatTime(minutes) {
+  return `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`;
+}
+
+const timetableConflictQuery = db.prepare(`
+  SELECT 1 FROM timetable_entries
+  WHERE id != ? AND entry_date = ? AND start_time < ? AND end_time > ?
+    AND (
+      (? IS NOT NULL AND room = ?)
+      OR (? IS NOT NULL AND lecturer_id = ?)
+      OR (degree_level = ? AND faculty_code = ? AND semester = ?)
+    )
+  LIMIT 1
+`);
+
+function timetableHasConflict(entry) {
+  return Boolean(timetableConflictQuery.get(
+    entry.id ?? -1,
+    entry.date,
+    entry.endTime,
+    entry.startTime,
+    entry.room || null,
+    entry.room || null,
+    entry.lecturerId || null,
+    entry.lecturerId || null,
+    entry.degreeLevel,
+    entry.facultyCode,
+    entry.semester
+  ));
+}
+
+function repairTimetableOverlaps() {
+  const entries = db.prepare(`
+    SELECT id, entry_date AS date, start_time AS startTime, end_time AS endTime,
+      room, lecturer_id AS lecturerId, degree_level AS degreeLevel,
+      faculty_code AS facultyCode, semester
+    FROM timetable_entries
+    WHERE entry_date IS NOT NULL AND start_time IS NOT NULL AND end_time IS NOT NULL
+    ORDER BY entry_date, start_time, id
+  `).all();
+  const updateEntry = db.prepare(`
+    UPDATE timetable_entries SET entry_date = ?, start_time = ?, end_time = ?
+    WHERE id = ?
+  `);
+
+  for (const entry of entries) {
+    const outsideSchoolHours = entry.startTime < '08:00' || entry.endTime > '14:00';
+    if (!outsideSchoolHours && !timetableHasConflict(entry)) continue;
+
+    const [startHour, startMinute] = entry.startTime.split(':').map(Number);
+    const [endHour, endMinute] = entry.endTime.split(':').map(Number);
+    const duration = endHour * 60 + endMinute - (startHour * 60 + startMinute);
+    let candidateDate = entry.date;
+    let scheduled = false;
+
+    for (let dayOffset = 0; dayOffset < 365 && !scheduled; dayOffset += 1) {
+      const date = new Date(`${candidateDate}T00:00:00Z`);
+      const weekday = date.getUTCDay();
+      if (weekday !== 0 && weekday !== 6) {
+        for (let start = 8 * 60; start + duration <= 14 * 60; start += 30) {
+          const startTime = formatTime(start);
+          const endTime = formatTime(start + duration);
+          if (timetableHasConflict({ ...entry, date: candidateDate, startTime, endTime })) continue;
+          updateEntry.run(candidateDate, startTime, endTime, entry.id);
+          entry.date = candidateDate;
+          entry.startTime = startTime;
+          entry.endTime = endTime;
+          scheduled = true;
+          break;
+        }
+      }
+      if (!scheduled) {
+        date.setUTCDate(date.getUTCDate() + 1);
+        candidateDate = date.toISOString().slice(0, 10);
+      }
+    }
+
+    if (!scheduled) throw new Error(`Could not resolve timetable overlap for entry ${entry.id}.`);
+  }
+}
+
+repairTimetableOverlaps();
 
 db.prepare(`
   UPDATE accounts SET faculty_code = CASE faculty
@@ -647,7 +750,9 @@ const seedDemoAcademicData = db.transaction(() => {
     VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?)
   `);
 
-  const timetableDates = weekdayDates(1, 10);
+  const timetableDates = weekdayDates(1, 20);
+  const timetableStartTimes = [8, 10, 12];
+  let timetableSessionIndex = 0;
   const attendanceDates = weekdayDates(-1, 3);
   const statuses = ['Present', 'Present', 'Late', 'Absent', 'Excused'];
   const feedbackCategories = [
@@ -721,19 +826,21 @@ const seedDemoAcademicData = db.transaction(() => {
   `).all();
   for (const group of groups) {
     const courses = findCourses.all(group.degreeLevel, group.facultyCode).filter((course) => course.position <= 3);
-    for (const [courseIndex, course] of courses.entries()) {
-      const startHour = [9, 11, 14][courseIndex];
-      for (const date of [timetableDates[courseIndex], timetableDates[courseIndex + 5]]) {
+    for (const course of courses) {
+      for (let meeting = 0; meeting < 2; meeting += 1) {
+        const dateIndex = Math.floor(timetableSessionIndex / timetableStartTimes.length);
+        const startHour = timetableStartTimes[timetableSessionIndex % timetableStartTimes.length];
         insertTimetable.run(
           group.degreeLevel,
           group.facultyCode,
           course.courseId,
-          date,
+          timetableDates[dateIndex],
           `${String(startHour).padStart(2, '0')}:00`,
-          `${String(startHour + 1).padStart(2, '0')}:30`,
-          `${group.facultyCode}-${201 + courseIndex}`,
+          formatTime(startHour * 60 + 90),
+          `${group.facultyCode}-${201 + course.position - 1}`,
           course.lecturerId
         );
+        timetableSessionIndex += 1;
       }
     }
   }
@@ -864,10 +971,147 @@ const seedExpandedElectiveRosters = db.transaction(() => {
   db.prepare('INSERT INTO demo_seed_state (seed_key) VALUES (?)').run(seedKey);
 });
 
+function seedDailyLecturerTimetables() {
+  const seedKey = 'daily-lecturer-timetable-v1';
+  const schedule = db.transaction(() => {
+    const alreadyMigrated = Boolean(db.prepare(
+      'SELECT 1 FROM demo_seed_state WHERE seed_key = ?'
+    ).get(seedKey));
+    if (!alreadyMigrated) {
+      db.prepare(`
+        DELETE FROM timetable_entries
+        WHERE EXISTS (
+          SELECT 1 FROM curriculum_courses c
+          WHERE c.course_id = timetable_entries.course_id
+            AND (
+              (c.semester = 1 AND c.position BETWEEN 1 AND 3
+                AND timetable_entries.room = c.faculty_code || '-' || (200 + c.position))
+              OR timetable_entries.room = c.faculty_code || '-' ||
+                CASE c.degree_level WHEN 'bachelor' THEN 'B' ELSE 'M' END || '-' || c.semester
+            )
+        )
+      `).run();
+    }
+
+  const lecturers = db.prepare(`
+    SELECT id FROM accounts
+    WHERE role = 'lecturer' AND active = 1
+    ORDER BY id
+  `).all();
+  const coursesByLecturer = new Map(lecturers.map(({ id }) => [id, []]));
+  for (const course of db.prepare(`
+    SELECT t.lecturer_id AS lecturerId, c.course_id AS courseId,
+      c.degree_level AS degreeLevel, c.faculty_code AS facultyCode,
+      c.semester, c.position
+    FROM lecturer_course_assignments t
+    JOIN curriculum_courses c ON c.course_id = t.course_id
+    JOIN accounts a ON a.id = t.lecturer_id AND a.active = 1
+    WHERE a.role = 'lecturer'
+    ORDER BY c.degree_level, c.faculty_code, c.semester, c.position
+  `).all()) {
+    const assignedCourses = coursesByLecturer.get(course.lecturerId);
+    if (assignedCourses) assignedCourses.push(course);
+  }
+
+  const insertEntry = db.prepare(`
+    INSERT INTO timetable_entries
+      (degree_level, faculty_code, semester, course_id, entry_date, start_time, end_time, room, lecturer_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const dates = weekdayDates(1, 5);
+  const preferredStarts = [8 * 60, 10 * 60, 12 * 60, 8 * 60 + 30, 9 * 60, 9 * 60 + 30,
+    10 * 60 + 30, 11 * 60, 11 * 60 + 30, 12 * 60 + 30];
+
+  for (const date of dates) {
+    const dayEntries = db.prepare(`
+      SELECT degree_level AS degreeLevel, faculty_code AS facultyCode,
+        semester, course_id AS courseId, room, lecturer_id AS lecturerId
+      FROM timetable_entries
+      WHERE entry_date = ? AND start_time IS NOT NULL AND end_time IS NOT NULL
+    `).all(date);
+    const dailyCounts = new Map();
+    const dailyCourses = new Map();
+    const selectedCohorts = new Map();
+    const cohortLoads = new Map();
+    for (const entry of dayEntries) {
+      if (entry.lecturerId) dailyCounts.set(entry.lecturerId, (dailyCounts.get(entry.lecturerId) || 0) + 1);
+      if (entry.lecturerId) {
+        if (!dailyCourses.has(entry.lecturerId)) dailyCourses.set(entry.lecturerId, new Set());
+        dailyCourses.get(entry.lecturerId).add(entry.courseId);
+        if (!selectedCohorts.has(entry.lecturerId)) selectedCohorts.set(entry.lecturerId, new Set());
+        selectedCohorts.get(entry.lecturerId).add(`${entry.degreeLevel}:${entry.facultyCode}:${entry.semester}`);
+      }
+      const cohortKey = `${entry.degreeLevel}:${entry.facultyCode}:${entry.semester}`;
+      cohortLoads.set(cohortKey, (cohortLoads.get(cohortKey) || 0) + 1);
+    }
+
+    for (let classTarget = 1; classTarget <= 2; classTarget += 1) {
+      for (const lecturer of lecturers) {
+        const assignedCourses = coursesByLecturer.get(lecturer.id) || [];
+        if (!assignedCourses.length) {
+          throw new Error(`Cannot schedule classes for lecturer ${lecturer.id}; no courses are assigned.`);
+        }
+        const usedCourses = dailyCourses.get(lecturer.id) || new Set();
+        const usedCohorts = selectedCohorts.get(lecturer.id) || new Set();
+        while ((dailyCounts.get(lecturer.id) || 0) < classTarget) {
+          const candidates = assignedCourses
+            .filter((course) => !usedCourses.has(course.courseId))
+            .sort((first, second) => {
+              const firstKey = `${first.degreeLevel}:${first.facultyCode}:${first.semester}`;
+              const secondKey = `${second.degreeLevel}:${second.facultyCode}:${second.semester}`;
+              return Number(usedCohorts.has(firstKey)) - Number(usedCohorts.has(secondKey)) ||
+                (cohortLoads.get(firstKey) || 0) - (cohortLoads.get(secondKey) || 0) ||
+                first.courseId.localeCompare(second.courseId);
+            });
+          let scheduled = false;
+
+          for (const course of candidates) {
+            const room = `${course.facultyCode}-${course.degreeLevel === 'bachelor' ? 'B' : 'M'}-${course.semester}`;
+            for (const start of preferredStarts) {
+              const startTime = formatTime(start);
+              const endTime = formatTime(start + 90);
+              if (timetableHasConflict({
+                date, startTime, endTime, room,
+                lecturerId: lecturer.id,
+                degreeLevel: course.degreeLevel,
+                facultyCode: course.facultyCode,
+                semester: course.semester
+              })) continue;
+
+              insertEntry.run(course.degreeLevel, course.facultyCode, course.semester,
+                course.courseId, date, startTime, endTime, room, lecturer.id);
+              usedCourses.add(course.courseId);
+              usedCohorts.add(`${course.degreeLevel}:${course.facultyCode}:${course.semester}`);
+              const cohortKey = `${course.degreeLevel}:${course.facultyCode}:${course.semester}`;
+              cohortLoads.set(cohortKey, (cohortLoads.get(cohortKey) || 0) + 1);
+              dailyCounts.set(lecturer.id, (dailyCounts.get(lecturer.id) || 0) + 1);
+              dailyCourses.set(lecturer.id, usedCourses);
+              selectedCohorts.set(lecturer.id, usedCohorts);
+              scheduled = true;
+              break;
+            }
+            if (scheduled) break;
+          }
+
+          if (!scheduled) {
+            throw new Error(`Could not schedule two daily classes for lecturer ${lecturer.id} on ${date}.`);
+          }
+        }
+      }
+    }
+    }
+    if (!alreadyMigrated) {
+      db.prepare('INSERT INTO demo_seed_state (seed_key) VALUES (?)').run(seedKey);
+    }
+    });
+    schedule.immediate();
+  }
+
 if (process.argv[2] !== 'create-admin' && process.env.SEED_DEMO_ACCOUNTS !== 'false') {
   seedDemoAcademicData();
   seedDemoCourseRegistrations();
   seedExpandedElectiveRosters();
+  seedDailyLecturerTimetables();
 }
 
 const app = express();
@@ -993,6 +1237,65 @@ function studentIsEnrolled(studentId, courseId) {
 app.get('/api/health', (req, res) => {
   db.prepare('SELECT 1').get();
   res.json({ status: 'ok', database: 'sqlite' });
+});
+
+app.post('/api/course-registrations', (req, res) => {
+  const name = typeof req.body.name === 'string' ? req.body.name.trim() : '';
+  const qualification = typeof req.body.qualification === 'string' ? req.body.qualification.trim() : '';
+  const email = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const department = typeof req.body.department === 'string' ? req.body.department.trim() : '';
+  const marksOrCgpa = typeof req.body.marksOrCgpa === 'string' ? req.body.marksOrCgpa.trim() : '';
+  const departments = ['Informatics', 'Mechanics', 'Automobile', 'Economics'];
+
+  if (!name || name.length > 100) return fail(res, 400, 'Enter a valid full name.');
+  if (!qualification || qualification.length > 200) return fail(res, 400, 'Enter your highest qualification.');
+  if (!email || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return fail(res, 400, 'Enter a valid email address.');
+  }
+  if (!marksOrCgpa || marksOrCgpa.length > 30) return fail(res, 400, 'Enter your marks or CGPA.');
+  if (!departments.includes(department)) return fail(res, 400, 'Select a valid department.');
+
+  const result = db.prepare(`
+    INSERT INTO course_registrations (name, highest_qualification, email, department, marks_or_cgpa)
+    VALUES (?, ?, ?, ?, ?)
+  `).run(name, qualification, email, department, marksOrCgpa);
+
+  res.status(201).json({
+    id: result.lastInsertRowid,
+    message: 'Your course registration has been submitted successfully.',
+  });
+});
+
+app.get('/api/course-registrations', authenticate, allowRoles('admin'), (req, res) => {
+  res.json(db.prepare(`
+    SELECT id, name,
+      highest_qualification AS qualification,
+      email, department, status,
+      marks_or_cgpa AS marksOrCgpa,
+      created_at AS createdAt
+    FROM course_registrations
+    ORDER BY id DESC
+  `).all());
+});
+
+app.patch('/api/course-registrations/:id', authenticate, allowRoles('admin'), (req, res) => {
+  const status = requiredText(req.body.status, 'Status', 30);
+  if (!['Approved'].includes(status)) {
+    return fail(res, 400, 'Select a valid course registration status.');
+  }
+  const result = db.prepare(`
+    UPDATE course_registrations SET status = ? WHERE id = ?
+  `).run(status, Number(req.params.id));
+  if (result.changes === 0) return fail(res, 404, 'Course registration request not found.');
+  res.json({ updated: true, status });
+});
+
+app.delete('/api/course-registrations/:id', authenticate, allowRoles('admin'), (req, res) => {
+  const result = db.prepare(`
+    DELETE FROM course_registrations WHERE id = ?
+  `).run(Number(req.params.id));
+  if (result.changes === 0) return fail(res, 404, 'Course registration request not found.');
+  res.json({ deleted: true });
 });
 
 app.post('/api/auth/login', (req, res) => {
@@ -1214,14 +1517,15 @@ app.get('/api/timetable', authenticate, (req, res) => {
     SELECT t.id, t.degree_level AS degreeLevel, t.faculty_code AS facultyCode,
       t.semester, t.entry_date AS date, t.start_time AS startTime, t.end_time AS endTime,
       t.room, c.course_id AS courseId, c.code AS courseCode, c.name AS course,
-      a.name AS lecturerName
+      t.lecturer_id AS lecturerId, a.name AS lecturerName
     FROM timetable_entries t
     LEFT JOIN curriculum_courses c ON c.course_id = t.course_id
     LEFT JOIN accounts a ON a.id = t.lecturer_id
-    WHERE (? = 'admin' OR (? = 'lecturer' AND t.faculty_code = ?))
+    WHERE (? = 'admin')
+       OR (? = 'lecturer' AND t.lecturer_id = ?)
        OR (? = 'student' AND t.degree_level = ? AND t.faculty_code = ?)
     ORDER BY t.entry_date, t.start_time
-  `).all(req.account.role, req.account.role, req.account.facultyCode,
+  `).all(req.account.role, req.account.role, req.account.id,
     req.account.role, req.account.degreeLevel, req.account.facultyCode);
   res.json(entries);
 });
@@ -1252,6 +1556,9 @@ app.post('/api/timetable', authenticate, allowRoles('admin'), (req, res) => {
   if (startTime && endTime && endTime <= startTime) {
     return fail(res, 400, 'To time must be later than from time.');
   }
+  if (startTime && (startTime < '08:00' || endTime > '14:00')) {
+    return fail(res, 400, 'Classes must be scheduled between 08:00 and 14:00.');
+  }
   const lecturerId = req.body.lecturerId ? requiredText(req.body.lecturerId, 'Lecturer ID', 30).toUpperCase() : null;
   if (lecturerId) {
     const lecturer = db.prepare("SELECT 1 FROM accounts WHERE id = ? AND role = 'lecturer' AND active = 1").get(lecturerId);
@@ -1261,6 +1568,13 @@ app.post('/api/timetable', authenticate, allowRoles('admin'), (req, res) => {
       WHERE course_id = ? AND lecturer_id = ?
     `).get(courseId, lecturerId);
     if (!assigned) return fail(res, 400, 'Choose the lecturer assigned to this course.');
+  }
+  const assignedLecturer = lecturerId || findCourseLecturer(courseId)?.lecturerId || null;
+  if (date && startTime && endTime && timetableHasConflict({
+    date, startTime, endTime, room, lecturerId: assignedLecturer,
+    degreeLevel, facultyCode, semester
+  })) {
+    return fail(res, 409, 'This class overlaps the same lecturer, room, or programme schedule.');
   }
   const result = db.prepare(`
     INSERT INTO timetable_entries
@@ -1382,7 +1696,7 @@ app.get('/api/dashboard', authenticate, (req, res) => {
   res.json(stats);
 });
 
-app.get('/api/attendance', authenticate, (req, res) => {
+app.get('/api/attendance', authenticate, allowRoles('student', 'lecturer'), (req, res) => {
   const sql = `
     SELECT a.id, a.student_id AS studentId, s.name AS studentName, a.course_id AS courseId, a.course,
       COALESCE(c.code, '') AS courseCode, a.attendance_date AS date, a.status, a.remarks
@@ -1394,7 +1708,7 @@ app.get('/api/attendance', authenticate, (req, res) => {
   res.json(ownRecords(sql, req.account));
 });
 
-app.post('/api/attendance', authenticate, allowRoles('lecturer', 'admin'), (req, res) => {
+app.post('/api/attendance', authenticate, allowRoles('lecturer'), (req, res) => {
   const studentId = requiredText(req.body.studentId, 'Student ID', 30).toUpperCase();
   const courseId = requiredText(req.body.courseId, 'Course');
   const date = requiredText(req.body.date, 'Date', 10);
@@ -1427,6 +1741,47 @@ app.post('/api/attendance', authenticate, allowRoles('lecturer', 'admin'), (req,
     VALUES (?, ?, ?, ?, ?, ?, ?)
   `).run(studentId, req.account.id, courseRecord.name, courseId, date, status, remarks);
   res.status(201).json({ id: Number(result.lastInsertRowid) });
+});
+
+app.get('/api/lecturer-attendance', authenticate, allowRoles('admin'), (req, res) => {
+  res.json(db.prepare(`
+    SELECT la.id, la.lecturer_id AS lecturerId, l.name AS lecturerName,
+      l.staff_number AS staffNumber, la.attendance_date AS date,
+      la.status, la.remarks
+    FROM lecturer_attendance la
+    JOIN accounts l ON l.id = la.lecturer_id
+    WHERE l.role = 'lecturer' AND l.active = 1
+    ORDER BY la.attendance_date DESC, l.name, la.id DESC
+  `).all());
+});
+
+app.post('/api/lecturer-attendance', authenticate, allowRoles('admin'), (req, res) => {
+  const lecturerId = requiredText(req.body.lecturerId, 'Lecturer ID', 30).toUpperCase();
+  const date = requiredText(req.body.date, 'Date', 10);
+  const status = requiredText(req.body.status, 'Status', 20);
+  const remarks = typeof req.body.remarks === 'string' ? req.body.remarks.trim().slice(0, 500) : '';
+  if (!validDate(date)) return fail(res, 400, 'Enter a valid date in YYYY-MM-DD format.');
+  if (!['Present', 'Late', 'Absent', 'Excused'].includes(status)) return fail(res, 400, 'Select a valid attendance status.');
+  const lecturer = db.prepare(`
+    SELECT 1 FROM accounts
+    WHERE id = ? AND role = 'lecturer' AND active = 1
+  `).get(lecturerId);
+  if (!lecturer) return fail(res, 404, 'Lecturer account not found.');
+
+  const result = db.prepare(`
+    INSERT INTO lecturer_attendance
+      (lecturer_id, attendance_date, status, remarks, recorded_by)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(lecturer_id, attendance_date) DO UPDATE SET
+      status = excluded.status,
+      remarks = excluded.remarks,
+      recorded_by = excluded.recorded_by
+  `).run(lecturerId, date, status, remarks, req.account.id);
+  const record = db.prepare(`
+    SELECT id FROM lecturer_attendance
+    WHERE lecturer_id = ? AND attendance_date = ?
+  `).get(lecturerId, date);
+  res.status(201).json({ id: Number(record.id) });
 });
 
 app.get('/api/marks', authenticate, (req, res) => {

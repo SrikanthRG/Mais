@@ -14,10 +14,11 @@ const navigation = [
   { label: 'Attendance', path: '/attendance', icon: '◷', roles: ['student', 'lecturer', 'admin'] },
   { label: 'Marks & results', path: '/marks', icon: '★', roles: ['student', 'lecturer', 'admin'] },
   { label: 'Student Advising', path: '/advising', icon: '♧', roles: ['lecturer'] },
-  { label: 'Feedback', path: '/feedback', icon: '✎', roles: ['student', 'admin'] },
-  { label: 'Files', path: '/files', icon: '▧', roles: ['student', 'admin'] },
-  { label: 'Support', path: '/support', icon: '?', roles: ['student', 'lecturer', 'admin'] },
+  { label: 'Review feedbacks', path: '/feedback', icon: '✎', roles: ['student', 'admin'] },
+  { label: 'Review files', path: '/files', icon: '▧', roles: ['student', 'admin'] },
+  { label: 'Support requests', path: '/support', icon: '?', roles: ['student', 'lecturer', 'admin'] },
   { label: 'Leave requests', path: '/leaves', icon: '◫', roles: ['lecturer', 'admin'] },
+  { label: 'Course registrations', path: '/course-registrations', icon: '✓', roles: ['admin'] },
   { label: 'Accounts', path: '/accounts', icon: '◎', roles: ['admin'] }
 ];
 
@@ -244,6 +245,7 @@ function App() {
           <Route path="feedback" element={<RequireRole user={user} roles={['student', 'admin']}><FeedbackPage user={user} /></RequireRole>} />
           <Route path="support" element={<RequireRole user={user} roles={['student', 'lecturer', 'admin']}><SupportPage user={user} /></RequireRole>} />
           <Route path="leaves" element={<RequireRole user={user} roles={['lecturer', 'admin']}><LeavePage user={user} /></RequireRole>} />
+          <Route path="course-registrations" element={<RequireRole user={user} roles={['admin']}><CourseRegistrationsPage /></RequireRole>} />
           <Route path="accounts" element={<RequireRole user={user} roles={['admin']}><AccountsPage /></RequireRole>} />
         </Route>
       ) : (
@@ -281,7 +283,6 @@ function HomePage({ portalSettings }) {
           <button type="button" className="guest-nav-link active" onClick={() => jumpTo('guestHero')}>Home</button>
           <button type="button" className="guest-nav-link" onClick={() => jumpTo('guestPortals')}>Portals</button>
           <button type="button" className="guest-nav-link" onClick={() => jumpTo('guestPrograms')}>Programs</button>
-          <Link className="guest-nav-link" to="/register">Register</Link>
         </nav>
 
         <div className="guest-topbar-actions">
@@ -294,7 +295,6 @@ function HomePage({ portalSettings }) {
           >
             {mobileNavOpen ? '✕ Close' : '☰ Menu'}
           </button>
-          <Link className="guest-signin-btn" to="/login">Sign in</Link>
         </div>
       </header>
 
@@ -303,10 +303,6 @@ function HomePage({ portalSettings }) {
           <div className="guest-hero-copy">
             <h1>Your campus, organized in one place.</h1>
             <p>Access course curricula, electives, lecture timetables, exam registrations, and academic records across students, lecturers, and administrators.</p>
-            <div className="guest-hero-actions">
-              <Link className="guest-primary-btn" to="/login">Sign in to portal <span className="btn-arrow">→</span></Link>
-              <Link className="guest-secondary-btn" to="/register">Create student account</Link>
-            </div>
           </div>
           <aside className="guest-side-card" aria-label="Portal highlights">
             <div className="guest-card-title">Academic platform</div>
@@ -345,7 +341,6 @@ function HomePage({ portalSettings }) {
             <p className="guest-panel-intro">Sign in with your student, lecturer, or administrator account to access courses, schedules, results, and university services.</p>
             <div className="guest-overview-links">
               <Link className="button button-primary" to="/login">Sign in to portal <span className="btn-arrow">→</span></Link>
-              <Link className="button button-secondary" to="/register">Register as student</Link>
             </div>
           </section>
 
@@ -408,11 +403,10 @@ function HomePage({ portalSettings }) {
 function RegisterPage({ portalSettings }) {
   const navigate = useNavigate();
   const [name, setName] = useState('');
-  const [identifier, setIdentifier] = useState('');
+  const [qualification, setQualification] = useState('');
   const [department, setDepartment] = useState('');
   const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
-  const [confirmPassword, setConfirmPassword] = useState('');
+  const [marksOrCgpa, setMarksOrCgpa] = useState('');
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -423,37 +417,25 @@ function RegisterPage({ portalSettings }) {
     event.preventDefault();
     setError('');
     setSuccess('');
-    if (password !== confirmPassword) {
-      setError('Passwords do not match.');
-      return;
-    }
-    const normalizedId = identifier.trim().toUpperCase();
-    const idMatch = normalizedId.match(/^(2NK|4NK)\d{2}(IM|MC|AU|EC)\d{3}$/);
-    const departmentMap = { Informatics: 'IM', Mechanics: 'MC', Automobile: 'AU', Economics: 'EC' };
-    if (idMatch && department && departmentMap[department] !== idMatch[2]) {
-      setError('Student ID faculty code must match the selected department.');
-      return;
-    }
 
     setSubmitting(true);
     try {
-      const result = await request('/auth/register', {
+      const result = await request('/course-registrations', {
         method: 'POST',
         body: JSON.stringify({
           name: name.trim(),
-          identifier: normalizedId,
-          faculty: department,
+          qualification: qualification.trim(),
           email: email.trim(),
-          password,
+          department,
+          marksOrCgpa: marksOrCgpa.trim(),
         }),
       });
-      setSuccess(result.message || `Student account ${result.id} created. You can now sign in.`);
+      setSuccess(result.message || 'Your course registration has been submitted.');
       setName('');
-      setIdentifier('');
+      setQualification('');
       setDepartment('');
       setEmail('');
-      setPassword('');
-      setConfirmPassword('');
+      setMarksOrCgpa('');
     } catch (registerError) {
       setError(registerError.message);
     } finally {
@@ -466,11 +448,11 @@ function RegisterPage({ portalSettings }) {
       <section className="login-showcase">
         <Link className="brand brand-light" to="/"><span className="brand-mark">N</span>{universityName}</Link>
         <div className="showcase-copy">
-          <span className="eyebrow eyebrow-light">STUDENT REGISTRATION</span>
-          <h1>Start your learning journey.</h1>
-          <p>Create a student profile to access your courses, attendance, timetable, and academic updates.</p>
+          <span className="eyebrow eyebrow-light">COURSE REGISTRATION</span>
+          <h1>Choose your next step.</h1>
+          <p>Register your interest and choose the department where you want to continue learning.</p>
         </div>
-        <div className="showcase-note"><span>✦</span> Student registration · Academic Information System</div>
+        <div className="showcase-note"><span>✦</span> Course registration · Academic Information System</div>
       </section>
       <section className="login-panel">
         <nav className="auth-top-nav" aria-label="Page navigation">
@@ -481,20 +463,28 @@ function RegisterPage({ portalSettings }) {
           <Link className="button button-secondary button-sm nav-pill-btn" to="/login">Sign in <span className="btn-arrow">→</span></Link>
         </nav>
         <form className="register-form" onSubmit={submit}>
-          <span className="eyebrow">CREATE ACCOUNT</span>
-          <h2>Create student account</h2>
-          <p className="muted">Enter your university details to create a student account.</p>
+          <span className="eyebrow">COURSE APPLICATION</span>
+          <h2>Register for course</h2>
+          <p className="muted">Tell us about yourself and the department you want to join.</p>
 
           <div className="form-grid">
             <div className="field field-wide">
               <label htmlFor="regFullName">Full name</label>
               <input id="regFullName" autoComplete="name" value={name} onChange={(event) => setName(event.target.value)} required />
             </div>
-            <div className="field">
-              <label htmlFor="regStudentId">Student ID</label>
-              <input id="regStudentId" value={identifier} onChange={(event) => setIdentifier(event.target.value)} placeholder="e.g. 4NK26IM001" required />
+            <div className="field field-wide">
+              <label htmlFor="regQualification">Highest qualification</label>
+              <input id="regQualification" value={qualification} onChange={(event) => setQualification(event.target.value)} placeholder="e.g. High School, Bachelor's degree" required />
             </div>
-            <div className="field">
+            <div className="field field-wide">
+              <label htmlFor="regEmail">Email</label>
+              <input id="regEmail" type="email" autoComplete="email" value={email} onChange={(event) => setEmail(event.target.value)} required />
+            </div>
+            <div className="field field-wide">
+              <label htmlFor="regMarksOrCgpa">Marks or CGPA</label>
+              <input id="regMarksOrCgpa" value={marksOrCgpa} onChange={(event) => setMarksOrCgpa(event.target.value)} placeholder="e.g. 85% or 8.5 CGPA" required />
+            </div>
+            <div className="field field-wide">
               <label htmlFor="regDepartment">Department</label>
               <select id="regDepartment" value={department} onChange={(event) => setDepartment(event.target.value)} required>
                 <option value="" disabled>Select department</option>
@@ -504,31 +494,18 @@ function RegisterPage({ portalSettings }) {
                 <option value="Economics">Economics</option>
               </select>
             </div>
-            <div className="field field-wide">
-              <label htmlFor="regEmail">University email</label>
-              <input id="regEmail" type="email" autoComplete="email" value={email} onChange={(event) => setEmail(event.target.value)} required />
-            </div>
-            <div className="field">
-              <label htmlFor="regPassword">Password</label>
-              <input id="regPassword" type="password" minLength={8} autoComplete="new-password" value={password} onChange={(event) => setPassword(event.target.value)} required />
-            </div>
-            <div className="field">
-              <label htmlFor="regConfirmPassword">Confirm password</label>
-              <input id="regConfirmPassword" type="password" minLength={8} autoComplete="new-password" value={confirmPassword} onChange={(event) => setConfirmPassword(event.target.value)} required />
-            </div>
           </div>
 
           {error && <Notice message={error} />}
           {success && (
             <div className="notice success" role="status">
-              {success} <Link to="/login" style={{ fontWeight: 700, textDecoration: 'underline' }}>Sign in now →</Link>
+              {success}
             </div>
           )}
 
           <button className={submitting ? 'button button-primary login-submit is-loading' : 'button button-primary login-submit'} type="submit" disabled={submitting}>
-            {submitting ? 'Creating account…' : 'Create account'} <span className="btn-arrow">→</span>
+            {submitting ? 'Submitting…' : 'Register for course'} <span className="btn-arrow">→</span>
           </button>
-          <p className="register-signin-note">Already registered? <Link to="/login">Sign in</Link></p>
         </form>
         <p className="login-footer">{universityName} <span>·</span> Academic portal</p>
       </section>
@@ -580,14 +557,14 @@ function Login({ onSignIn, portalSettings }) {
             <button type="button" className="button button-secondary button-sm nav-pill-btn" onClick={() => { if (window.history.length > 1) navigate(-1); else navigate('/'); }}><span className="btn-arrow-left">←</span> Back</button>
             <Link className="button button-secondary button-sm nav-pill-btn" to="/">⌂ Home</Link>
           </div>
-          <Link className="button button-secondary button-sm nav-pill-btn" to="/register">Create student account <span className="btn-arrow">→</span></Link>
+          <Link className="button button-secondary button-sm nav-pill-btn" to="/register">Register for course <span className="btn-arrow">→</span></Link>
         </nav>
         <form className="login-form" onSubmit={submit}>
           <span className="eyebrow">WELCOME BACK</span>
           <h2>Sign in to your portal</h2>
           <p className="muted">Use your portal ID to continue.</p>
           <label htmlFor="identifier">Portal ID</label>
-          <input id="identifier" autoComplete="username" value={identifier} onChange={(event) => setIdentifier(event.target.value)} placeholder="e.g. 2NK26IM001" required />
+          <input id="identifier" autoComplete="username" value={identifier} onChange={(event) => setIdentifier(event.target.value)} placeholder="Enter your ID" required />
           <label htmlFor="password">Password</label>
           <input id="password" type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder="Enter your password" required />
           {error && <p className="form-error" role="alert">{error}</p>}
@@ -658,7 +635,6 @@ function Portal({ user, onSignOut, portalSettings }) {
           </> : renderLinks(links)}
         </nav>
         <div className="sidebar-bottom">
-          <div className="help-card"><span className="help-icon">?</span><strong>Need a hand?</strong><span>Our support team is here to help.</span><Link to="/support">Visit support <span>→</span></Link></div>
           <div className="profile-row">
             <span className="avatar">{user.name.split(' ').map((part) => part[0]).slice(0, 2).join('')}</span>
             <span className="profile-copy"><strong>{user.name}</strong><small>{user.role}</small></span>
@@ -717,7 +693,8 @@ function Dashboard({ user, portalSettings, onSettingsUpdated }) {
 
   useEffect(() => {
     let active = true;
-    Promise.allSettled([request('/dashboard'), request('/attendance'), request('/electives/window')])
+    const attendanceEndpoint = user.role === 'admin' ? '/lecturer-attendance' : '/attendance';
+    Promise.allSettled([request('/dashboard'), request(attendanceEndpoint), request('/electives/window')])
       .then(([dashboardResult, attendanceResult, windowResult]) => {
         if (!active) return;
         if (dashboardResult.status === 'fulfilled') {
@@ -819,8 +796,10 @@ function Dashboard({ user, portalSettings, onSettingsUpdated }) {
           <div className="panel-heading"><div><span className="eyebrow">LATEST ACTIVITY</span><h2>{isStudent ? 'Recent attendance' : 'Attendance activity'}</h2></div><Link className="text-link" to="/attendance">View all <span>→</span></Link></div>
           {loadingAttendance ? <Loading /> : attendanceError ? <Notice message={attendanceError} /> : records.length ? <DataTable columns={[
             { key: 'date', label: 'DATE' },
-            ...(!isStudent ? [{ key: 'studentName', label: 'STUDENT' }] : []),
-            { key: 'course', label: 'COURSE' },
+            ...(user.role === 'admin'
+              ? [{ key: 'lecturerName', label: 'LECTURER' }]
+              : !isStudent ? [{ key: 'studentName', label: 'STUDENT' }] : []),
+            ...(user.role !== 'admin' ? [{ key: 'course', label: 'COURSE' }] : []),
             { key: 'status', label: 'STATUS' }
           ]} rows={records} /> : <EmptyState text="Attendance records will appear here as they are added." />}
         </section>
@@ -1444,10 +1423,10 @@ function SchoolCalendarPage() {
 
   return (
     <div className="page-stack">
-      <PageHeading eyebrow="ACADEMIC CALENDAR" title="School Calendar" description="Upcoming classes and scheduled academic sessions for your faculty." />
+      <PageHeading eyebrow="ACADEMIC CALENDAR" title="School Calendar" description="Upcoming classes and scheduled academic sessions assigned to you." />
       {error && <Notice message={error} />}
       <section className="panel">
-        <div className="panel-heading"><div><span className="eyebrow">UPCOMING</span><h2>Faculty schedule</h2></div><span className="record-count">{datedEntries.length} sessions</span></div>
+        <div className="panel-heading"><div><span className="eyebrow">UPCOMING</span><h2>Your schedule</h2></div><span className="record-count">{datedEntries.length} sessions</span></div>
         {loading ? <Loading /> : days.length ? <div className="calendar-agenda">
           {days.map(([date, entries]) => (
             <section className="calendar-day" key={date}>
@@ -1537,7 +1516,7 @@ function TimetablePage({ user }) {
 
   return (
     <div className="page-stack">
-      <PageHeading eyebrow={user.role === 'lecturer' ? 'LECTURER PORTAL' : 'ACADEMIC CALENDAR'} title="Timetable" description="View scheduled classes for the current programme and faculty." />
+      <PageHeading eyebrow={user.role === 'lecturer' ? 'LECTURER PORTAL' : 'ACADEMIC CALENDAR'} title="Timetable" description={user.role === 'lecturer' ? 'View classes assigned to you.' : 'View scheduled classes for the current programme and faculty.'} />
       {error && <Notice message={error} />}
       {success && <Notice success message={success} />}
       {user.role === 'admin' && <CreateForm user={user} fields={[
@@ -1963,17 +1942,122 @@ function RegistrationsPage({ user }) {
 
 function AttendancePage({ user }) {
   if (user.role === 'lecturer') return <LecturerAttendancePage user={user} />;
-  return <ResourcePage title="Attendance" eyebrow="ACADEMIC RECORDS" description={user.role === 'student' ? 'Your attendance record across registered courses.' : 'Review attendance or record a student session.'} endpoint="/attendance" user={user} allowCreate createRoles={['lecturer', 'admin']} columns={[
+  if (user.role === 'admin') return <AdminLecturerAttendancePage />;
+  return <ResourcePage title="Attendance" eyebrow="ACADEMIC RECORDS" description="Your attendance record across registered courses." endpoint="/attendance" user={user} allowCreate={false} createRoles={[]} columns={[
     { key: 'date', label: 'DATE' },
-    ...(user.role === 'student' ? [] : [{ key: 'studentName', label: 'STUDENT' }, { key: 'studentId', label: 'STUDENT ID' }]),
     { key: 'course', label: 'COURSE' }, { key: 'status', label: 'STATUS' }, { key: 'remarks', label: 'REMARKS' }
-  ]} fields={[
-    { name: 'courseId', label: 'Course', type: 'course' },
-    { name: 'studentId', label: 'Student ID', type: 'student' },
-    { name: 'date', label: 'Date', type: 'date', defaultValue: new Date().toISOString().slice(0, 10) },
-    { name: 'status', label: 'Status', type: 'select', options: ['Present', 'Late', 'Absent', 'Excused'].map((value) => ({ value, label: value })) },
-    { name: 'remarks', label: 'Remarks', type: 'text', required: false, maxLength: 500, wide: true }
-  ]} />;
+  ]} fields={[]} />;
+}
+
+function AdminLecturerAttendancePage() {
+  const [lecturers, setLecturers] = useState([]);
+  const [records, setRecords] = useState([]);
+  const [date, setDate] = useState(new Date().toISOString().slice(0, 10));
+  const [statuses, setStatuses] = useState({});
+  const [remarks, setRemarks] = useState({});
+  const [error, setError] = useState('');
+  const [success, setSuccess] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [savingLecturerId, setSavingLecturerId] = useState('');
+
+  async function reload() {
+    setLoading(true);
+    setError('');
+    const [accountsResult, attendanceResult] = await Promise.allSettled([
+      request('/accounts'),
+      request('/lecturer-attendance')
+    ]);
+    if (accountsResult.status === 'fulfilled') {
+      setLecturers(accountsResult.value.filter((account) => account.role === 'lecturer' && account.active));
+    } else {
+      setLecturers([]);
+      setError(accountsResult.reason?.message || 'Unable to load lecturers.');
+    }
+    if (attendanceResult.status === 'fulfilled') {
+      setRecords(attendanceResult.value);
+    } else {
+      setRecords([]);
+      setError(attendanceResult.reason?.message || 'Unable to load lecturer attendance.');
+    }
+    setLoading(false);
+  }
+
+  useEffect(() => { reload(); }, []);
+
+  useEffect(() => {
+    const statusesForDate = {};
+    const remarksForDate = {};
+    records.filter((record) => record.date === date).forEach((record) => {
+      statusesForDate[record.lecturerId] = record.status;
+      remarksForDate[record.lecturerId] = record.remarks || '';
+    });
+    setStatuses(statusesForDate);
+    setRemarks(remarksForDate);
+  }, [records, date]);
+
+  async function saveLecturerAttendance(lecturer) {
+    setSavingLecturerId(lecturer.id);
+    setError('');
+    setSuccess('');
+    try {
+      await request('/lecturer-attendance', {
+        method: 'POST',
+        body: JSON.stringify({
+          lecturerId: lecturer.id,
+          date,
+          status: statuses[lecturer.id] || 'Present',
+          remarks: remarks[lecturer.id] || ''
+        })
+      });
+      setSuccess(`Attendance saved for ${lecturer.name}.`);
+      await reload();
+    } catch (saveError) {
+      setError(saveError.message);
+    } finally {
+      setSavingLecturerId('');
+    }
+  }
+
+  return (
+    <div className="page-stack">
+      <PageHeading eyebrow="STAFF ATTENDANCE" title="Lecturer attendance" description="Record and review daily attendance for active lecturers." />
+      {error && <Notice message={error} />}
+      {success && <Notice success message={success} />}
+      <section className="panel attendance-session-panel">
+        <div className="panel-heading"><div><span className="eyebrow">DAILY REGISTER</span><h2>Lecturer presence</h2></div><span className="attendance-calendar-icon">▣</span></div>
+        <div className="form-grid">
+          <div className="field">
+            <label htmlFor="lecturerAttendanceDate">Attendance date</label>
+            <input id="lecturerAttendanceDate" type="date" value={date} onChange={(event) => setDate(event.target.value)} />
+          </div>
+        </div>
+      </section>
+      <section className="panel data-panel attendance-register-panel">
+        <div className="panel-heading">
+          <div><span className="eyebrow">LECTURER REGISTER</span><h2>{date}</h2></div>
+          <span className="record-count">Total lecturers: {lecturers.length}</span>
+        </div>
+        {loading ? <Loading /> : lecturers.length ? (
+          <div className="table-wrap">
+            <table>
+              <thead><tr><th>STAFF ID</th><th>LECTURER NAME</th><th>ATTENDANCE</th><th>REMARKS</th><th>RECORD</th></tr></thead>
+              <tbody>{lecturers.map((lecturer) => (
+                <tr key={lecturer.id}>
+                  <td>{lecturer.staffNumber || lecturer.id}</td>
+                  <td>{lecturer.name}</td>
+                  <td><select className="table-select" aria-label={`Attendance status for ${lecturer.name}`} value={statuses[lecturer.id] || 'Present'} onChange={(event) => setStatuses({ ...statuses, [lecturer.id]: event.target.value })}>
+                    {['Present', 'Late', 'Absent', 'Excused'].map((status) => <option key={status}>{status}</option>)}
+                  </select></td>
+                  <td><input className="table-input" type="text" maxLength={500} aria-label={`Remarks for ${lecturer.name}`} value={remarks[lecturer.id] || ''} onChange={(event) => setRemarks({ ...remarks, [lecturer.id]: event.target.value })} /></td>
+                  <td><button className={savingLecturerId === lecturer.id ? 'button button-primary attendance-save-button is-loading' : 'button button-primary attendance-save-button'} type="button" disabled={savingLecturerId === lecturer.id} onClick={() => saveLecturerAttendance(lecturer)}>{savingLecturerId === lecturer.id ? 'Saving…' : statuses[lecturer.id] ? 'Save update' : 'Save attendance'}</button></td>
+                </tr>
+              ))}</tbody>
+            </table>
+          </div>
+        ) : <EmptyState text="No active lecturer accounts are available." />}
+      </section>
+    </div>
+  );
 }
 
 function LecturerAttendancePage({ user }) {
@@ -2193,6 +2277,102 @@ const FACULTY_CODE_MAP = {
   Automobile: 'AU',
   Economics: 'EC',
 };
+
+function CourseRegistrationsPage() {
+  const { records, setRecords, error, setError, loading, reload } = useRecords('/course-registrations');
+  const [success, setSuccess] = useState('');
+  const [updatingId, setUpdatingId] = useState(null);
+
+  async function approveRequest(record) {
+    setError('');
+    setSuccess('');
+    setUpdatingId(record.id);
+    try {
+      await request(`/course-registrations/${record.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status: 'Approved' }),
+      });
+      setRecords((current) => current.map((item) =>
+        item.id === record.id ? { ...item, status: 'Approved' } : item
+      ));
+      setSuccess(`${record.name}'s course registration was approved.`);
+    } catch (approveError) {
+      setError(approveError.message);
+    } finally {
+      setUpdatingId(null);
+    }
+  }
+
+  async function deleteRequest(record) {
+    if (!window.confirm(`Delete ${record.name}'s course registration request?`)) return;
+    setError('');
+    setSuccess('');
+    setUpdatingId(record.id);
+    try {
+      await request(`/course-registrations/${record.id}`, { method: 'DELETE' });
+      setRecords((current) => current.filter((item) => item.id !== record.id));
+      setSuccess(`${record.name}'s course registration was deleted.`);
+    } catch (deleteError) {
+      setError(deleteError.message);
+    } finally {
+      setUpdatingId(null);
+    }
+  }
+
+  return (
+    <div className="page-stack">
+      <PageHeading
+        eyebrow="ADMINISTRATION"
+        title="Course registration requests"
+        description="Review public course registrations and approve or delete each applicant request."
+      />
+      {error && <Notice message={error} />}
+      {success && <Notice success message={success} />}
+      <section className="panel data-panel">
+        <div className="panel-heading">
+          <div><span className="eyebrow">REQUESTS</span><h2>Applicant submissions</h2></div>
+          <button type="button" className="button button-secondary button-sm" onClick={reload}>Refresh</button>
+        </div>
+        {loading ? <Loading /> : (
+          <DataTable
+            columns={[
+              { key: 'name', label: 'Applicant' },
+              { key: 'qualification', label: 'Highest qualification' },
+              { key: 'email', label: 'Email' },
+              { key: 'marksOrCgpa', label: 'Marks / CGPA' },
+              { key: 'department', label: 'Department' },
+              { key: 'status', label: 'Status' },
+              { key: 'createdAt', label: 'Submitted' },
+            ]}
+            rows={records}
+            actions={(record) => (
+              <div style={{ display: 'flex', gap: 6 }}>
+                {record.status !== 'Approved' && (
+                  <button
+                    type="button"
+                    className="button button-primary button-sm"
+                    disabled={updatingId === record.id}
+                    onClick={() => approveRequest(record)}
+                  >
+                    Approve
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="button button-secondary button-sm"
+                  disabled={updatingId === record.id}
+                  onClick={() => deleteRequest(record)}
+                >
+                  Delete
+                </button>
+              </div>
+            )}
+          />
+        )}
+      </section>
+    </div>
+  );
+}
 
 function AccountsPage() {
   const [records, setRecords] = useState([]);

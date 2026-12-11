@@ -1,5 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const Database = require('better-sqlite3');
 const baseUrl = 'http://127.0.0.1:3000';
 const databasePath = '/data/namma-kalike.sqlite';
 
@@ -32,6 +33,120 @@ test('student login, profile, and role isolation', async () => {
 
   const adminOnly = await api('/api/accounts', { token });
   assert.equal(adminOnly.status, 403);
+});
+
+test('only administrators can manage lecturer attendance', async () => {
+  const adminLogin = await api('/api/auth/login', {
+    method: 'POST',
+    body: { identifier: 'ADMIN001', password: 'admin123' },
+  });
+  assert.equal(adminLogin.status, 200);
+
+  const lecturerLogin = await api('/api/auth/login', {
+    method: 'POST',
+    body: { identifier: 'BLEC001', password: 'lecturer123' },
+  });
+  assert.equal(lecturerLogin.status, 200);
+
+  const save = await api('/api/lecturer-attendance', {
+    token: adminLogin.result.token,
+    method: 'POST',
+    body: {
+      lecturerId: 'BLEC001',
+      date: '2026-12-08',
+      status: 'Present',
+      remarks: 'Recorded by administration',
+    },
+  });
+  assert.equal(save.status, 201);
+
+  const records = await api('/api/lecturer-attendance', { token: adminLogin.result.token });
+  assert.equal(records.status, 200);
+  assert.equal(records.result.some((record) =>
+    record.lecturerId === 'BLEC001' &&
+    record.date === '2026-12-08' &&
+    record.status === 'Present'
+  ), true);
+
+  const forbiddenLecturer = await api('/api/lecturer-attendance', { token: lecturerLogin.result.token });
+  assert.equal(forbiddenLecturer.status, 403);
+  const forbiddenAdmin = await api('/api/attendance', { token: adminLogin.result.token });
+  assert.equal(forbiddenAdmin.status, 403);
+
+  const db = new Database(databasePath);
+  db.prepare("DELETE FROM lecturer_attendance WHERE lecturer_id = ? AND attendance_date = ?")
+    .run('BLEC001', '2026-12-08');
+  db.close();
+});
+
+test('public course registration stores applicant details', async () => {
+  const registration = await api('/api/course-registrations', {
+    method: 'POST',
+    body: {
+      name: 'Test Applicant',
+      qualification: "Bachelor's degree",
+      email: 'test.applicant@example.com',
+      department: 'Informatics',
+      marksOrCgpa: '8.5 CGPA',
+    },
+  });
+  assert.equal(registration.status, 201);
+  assert.ok(registration.result.id);
+
+  const Database = require('better-sqlite3');
+  const db = new Database(databasePath);
+  const stored = db.prepare(`
+    SELECT name, highest_qualification AS qualification, email, department,
+      marks_or_cgpa AS marksOrCgpa, status
+    FROM course_registrations
+    WHERE id = ?
+  `).get(registration.result.id);
+  db.close();
+  assert.deepEqual(stored, {
+    name: 'Test Applicant',
+    qualification: "Bachelor's degree",
+    email: 'test.applicant@example.com',
+    department: 'Informatics',
+    marksOrCgpa: '8.5 CGPA',
+    status: 'Pending',
+  });
+
+  const publicList = await api('/api/course-registrations');
+  assert.equal(publicList.status, 401);
+
+  const adminLogin = await api('/api/auth/login', {
+    method: 'POST',
+    body: { identifier: 'ADMIN001', password: 'admin123' },
+  });
+  const adminRequests = await api('/api/course-registrations', {
+    token: adminLogin.result.token,
+  });
+  assert.equal(adminRequests.status, 200);
+  assert.ok(adminRequests.result.some((request) => request.id === registration.result.id));
+
+  const approved = await api(`/api/course-registrations/${registration.result.id}`, {
+    token: adminLogin.result.token,
+    method: 'PATCH',
+    body: { status: 'Approved' },
+  });
+  assert.equal(approved.status, 200);
+  assert.equal(approved.result.status, 'Approved');
+
+  const studentLogin = await api('/api/auth/login', {
+    method: 'POST',
+    body: { identifier: '4NK25IM002', password: 'student123' },
+  });
+  const studentList = await api('/api/course-registrations', {
+    token: studentLogin.result.token,
+  });
+  assert.equal(studentList.status, 403);
+
+  const deleted = await api(`/api/course-registrations/${registration.result.id}`, {
+    token: adminLogin.result.token,
+    method: 'DELETE',
+  });
+  assert.equal(deleted.status, 200);
+  assert.equal(deleted.result.deleted, true);
 });
 
 test('wrong password is rejected and no password is stored in plain text', async () => {
@@ -176,6 +291,46 @@ test('demo academic tabs include schedules, records, and service requests', asyn
   assert.ok(allFeedback.result.length > 0);
   assert.ok(allFiles.result.length > 0);
   assert.ok(allTimetable.result.length > 0);
+  const scheduledByDate = new Map();
+  for (const entry of allTimetable.result) {
+    if (!entry.date || !entry.startTime || !entry.endTime) continue;
+    assert.ok(entry.startTime >= '08:00' && entry.endTime <= '14:00',
+      `Timetable class is outside school hours on ${entry.date}.`);
+    const sameDayEntries = scheduledByDate.get(entry.date) || [];
+    assert.ok(sameDayEntries.every((scheduled) => {
+      const timeDoesNotOverlap = scheduled.startTime >= entry.endTime || scheduled.endTime <= entry.startTime;
+      const sharesResource = (entry.room && scheduled.room === entry.room) ||
+        (entry.lecturerId && scheduled.lecturerId === entry.lecturerId) ||
+        (entry.degreeLevel === scheduled.degreeLevel &&
+          entry.facultyCode === scheduled.facultyCode &&
+          entry.semester === scheduled.semester);
+      return timeDoesNotOverlap || !sharesResource;
+    }), `Classes overlap in the same room, lecturer, or programme on ${entry.date}.`);
+    sameDayEntries.push(entry);
+    scheduledByDate.set(entry.date, sameDayEntries);
+  }
+
+  const Database = require('better-sqlite3');
+  const db = new Database(databasePath);
+  const lecturerIds = db.prepare(`
+    SELECT id FROM accounts WHERE role = 'lecturer' AND active = 1
+  `).all().map(({ id }) => id);
+  db.close();
+  const upcomingWeekdays = [];
+  const dateCursor = new Date();
+  while (upcomingWeekdays.length < 5) {
+    dateCursor.setUTCDate(dateCursor.getUTCDate() + 1);
+    if (dateCursor.getUTCDay() !== 0 && dateCursor.getUTCDay() !== 6) {
+      upcomingWeekdays.push(dateCursor.toISOString().slice(0, 10));
+    }
+  }
+  for (const date of upcomingWeekdays) {
+    const dailyEntries = allTimetable.result.filter((entry) => entry.date === date && entry.lecturerId);
+    for (const lecturerId of lecturerIds) {
+      assert.ok(dailyEntries.filter((entry) => entry.lecturerId === lecturerId).length >= 2,
+        `Lecturer ${lecturerId} has fewer than two classes on ${date}.`);
+    }
+  }
 
   const lecturerLogin = await api('/api/auth/login', {
     method: 'POST',
@@ -193,6 +348,19 @@ test('demo academic tabs include schedules, records, and service requests', asyn
   assert.ok(lecturerSupport.result.length > 0);
   assert.ok(lecturerLeaves.result.length > 0);
   assert.ok(lecturerTimetable.result.length > 0);
+  assert.ok(lecturerTimetable.result.every((entry) => entry.lecturerId === 'BLEC001'));
+
+  const secondLecturerLogin = await api('/api/auth/login', {
+    method: 'POST',
+    body: { identifier: 'MLEC001', password: 'lecturer123' },
+  });
+  assert.equal(secondLecturerLogin.status, 200);
+  const secondLecturerTimetable = await api('/api/timetable', {
+    token: secondLecturerLogin.result.token,
+  });
+  assert.equal(secondLecturerTimetable.status, 200);
+  assert.ok(secondLecturerTimetable.result.length > 0);
+  assert.ok(secondLecturerTimetable.result.every((entry) => entry.lecturerId === 'MLEC001'));
 });
 
 test('every curriculum course has a registered demo student', async () => {
@@ -637,7 +805,7 @@ test('lecture timetable validates and stores from and to times', async () => {
       faculty: 'Informatics',
       semester: 1,
       courseId: course.courseId,
-      date: '2026-12-10',
+      date: '2030-12-10',
       startTime: '09:00',
       room: 'IM-301',
       lecturerId: course.lecturerId,
@@ -653,7 +821,7 @@ test('lecture timetable validates and stores from and to times', async () => {
       faculty: 'Informatics',
       semester: 1,
       courseId: course.courseId,
-      date: '2026-12-10',
+      date: '2030-12-10',
       startTime: '11:00',
       endTime: '10:00',
       room: 'IM-301',
@@ -662,7 +830,23 @@ test('lecture timetable validates and stores from and to times', async () => {
   });
   assert.equal(reversedRange.status, 400);
 
+  const outsideSchoolHours = await api('/api/timetable', {
+    token: adminToken,
+    method: 'POST',
+    body: {
+      degreeLevel: 'bachelor',
+      faculty: 'Informatics',
+      semester: 1,
+      courseId: course.courseId,
+      date: '2030-12-10',
+      startTime: '13:00',
+      endTime: '14:30',
+    },
+  });
+  assert.equal(outsideSchoolHours.status, 400);
+
   let createdId = null;
+  let parallelId = null;
   try {
     const created = await api('/api/timetable', {
       token: adminToken,
@@ -672,9 +856,9 @@ test('lecture timetable validates and stores from and to times', async () => {
         faculty: 'Informatics',
         semester: 1,
         courseId: course.courseId,
-        date: '2026-12-10',
-        startTime: '14:00',
-        endTime: '15:30',
+        date: '2030-12-10',
+        startTime: '12:00',
+        endTime: '13:30',
         room: 'IM-301',
         lecturerId: course.lecturerId,
       },
@@ -686,8 +870,41 @@ test('lecture timetable validates and stores from and to times', async () => {
     assert.equal(listRes.status, 200);
     const entry = listRes.result.find((row) => row.id === createdId);
     assert.ok(entry);
-    assert.equal(entry.startTime, '14:00');
-    assert.equal(entry.endTime, '15:30');
+    assert.equal(entry.startTime, '12:00');
+    assert.equal(entry.endTime, '13:30');
+
+    const overlapping = await api('/api/timetable', {
+      token: adminToken,
+      method: 'POST',
+      body: {
+        degreeLevel: 'bachelor',
+        faculty: 'Informatics',
+        semester: 1,
+        courseId: 'bachelor-IM-1-2',
+        date: '2030-12-10',
+        startTime: '12:30',
+        endTime: '13:00',
+        room: 'IM-302',
+      },
+    });
+    assert.equal(overlapping.status, 409);
+
+    const parallel = await api('/api/timetable', {
+      token: adminToken,
+      method: 'POST',
+      body: {
+        degreeLevel: 'bachelor',
+        faculty: 'Mechanics',
+        semester: 1,
+        courseId: 'bachelor-MC-1-1',
+        date: '2030-12-10',
+        startTime: '12:00',
+        endTime: '13:30',
+        room: 'MC-B-1',
+      },
+    });
+    assert.equal(parallel.status, 201);
+    parallelId = parallel.result.id;
 
     const duplicate = await api('/api/timetable', {
       token: adminToken,
@@ -697,9 +914,9 @@ test('lecture timetable validates and stores from and to times', async () => {
         faculty: 'Informatics',
         semester: 1,
         courseId: course.courseId,
-        date: '2026-12-10',
-        startTime: '14:00',
-        endTime: '15:30',
+        date: '2030-12-10',
+        startTime: '12:00',
+        endTime: '13:30',
         room: 'IM-301',
         lecturerId: course.lecturerId,
       },
@@ -710,6 +927,7 @@ test('lecture timetable validates and stores from and to times', async () => {
       const Database = require('better-sqlite3');
       const db = new Database(databasePath);
       db.prepare('DELETE FROM timetable_entries WHERE id = ?').run(createdId);
+      if (parallelId !== null) db.prepare('DELETE FROM timetable_entries WHERE id = ?').run(parallelId);
       db.close();
     }
   }
