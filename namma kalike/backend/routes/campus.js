@@ -1,9 +1,11 @@
+const fs = require('node:fs');
 const express = require('express');
-const { db } = require('../db.js');
+const { db, databasePath } = require('../db.js');
 const {
   fail,
   authenticate,
   allowRoles,
+  getUptimeSeconds,
 } = require('../middleware.js');
 
 const router = express.Router();
@@ -26,12 +28,33 @@ function validTime(value) {
 }
 
 // =========================================================================
-// EXISTING PORTAL ROUTES PRESERVED (/api/health, /api/dashboard, /api/files,
+// EXISTING PORTAL ROUTES PRESERVED (/api/health, /api/health/ready, /api/dashboard, /api/files,
 // /api/feedback, /api/support, /api/leaves, /api/inquiries, /api/course-registrations)
 // =========================================================================
 router.get('/api/health', (req, res) => {
   db.prepare('SELECT 1').get();
   res.json({ status: 'ok', database: 'sqlite' });
+});
+
+router.get('/api/health/ready', (req, res) => {
+  try {
+    db.prepare('SELECT 1').get();
+    const journalRow = db.prepare('PRAGMA journal_mode').get();
+    const sizeBytes = fs.existsSync(databasePath) ? fs.statSync(databasePath).size : 0;
+    const mods = db.prepare('SELECT module_name AS moduleName, maintenance_mode AS maintenanceMode FROM module_states ORDER BY module_name').all();
+    res.json({
+      status: 'READY',
+      uptimeSeconds: getUptimeSeconds(),
+      database: {
+        engine: 'sqlite',
+        journalMode: String(journalRow?.journal_mode || 'unknown').toUpperCase(),
+        sizeBytes,
+      },
+      modules: Object.fromEntries(mods.map((m) => [m.moduleName, m.maintenanceMode ? 'MAINTENANCE' : 'ONLINE'])),
+    });
+  } catch (err) {
+    res.status(503).json({ status: 'DEGRADED', error: err.message });
+  }
 });
 
 router.get('/api/dashboard', authenticate, (req, res) => {

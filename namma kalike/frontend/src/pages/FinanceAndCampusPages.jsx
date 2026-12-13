@@ -265,13 +265,17 @@ export function StudentAdvisingPage({ user }) {
   const courses = records.filter((course) => course.lecturerId === user.id);
   const [courseId, setCourseId] = useState('');
   const [students, setStudents] = useState([]);
+  const [mentees, setMentees] = useState([]);
   const [leaveReqs, setLeaveReqs] = useState([]);
   const [rosterError, setRosterError] = useState('');
   const [rosterLoading, setRosterLoading] = useState(false);
   const [success, setSuccess] = useState('');
 
   async function loadLeaveReqs() {
-    request('/finance/requests').then(setLeaveReqs).catch(() => {});
+    Promise.all([
+      request('/finance/requests').then(setLeaveReqs).catch(() => {}),
+      request('/academics/lecturer/mentees').then(setMentees).catch(() => {}),
+    ]);
   }
   useEffect(() => { loadLeaveReqs(); }, []);
 
@@ -303,9 +307,37 @@ export function StudentAdvisingPage({ user }) {
   const selectedCourse = courses.find((course) => course.courseId === courseId);
   return (
     <div className="page-stack">
-      <PageHeading eyebrow="ADVISOR QUEUE & ROSTERS" title="Student Advising" description="Adjudicate mentee LEAVE requests routed to you and inspect enrolled course rosters." />
+      <PageHeading eyebrow="ADVISOR QUEUE & MENTEE STANDING" title="Student Advising" description="Inspect assigned mentees' CGPA, earned ECTS, <75% attendance alerts, and holds, and adjudicate LEAVE requests." />
       {error && <Notice message={error} />}
       {success && <Notice success message={success} />}
+
+      <section className="panel data-panel">
+        <div className="panel-heading"><div><span className="eyebrow">ASSIGNED MENTEES</span><h2>Mentee Standing &amp; Risk Alerts</h2></div><span className="record-count">{mentees.length} mentees</span></div>
+        <DataTable
+          columns={[
+            { key: 'studentId', label: 'STUDENT ID' },
+            { key: 'name', label: 'NAME' },
+            { key: 'currentSemester', label: 'SEM' },
+            { key: 'cgpa', label: 'CGPA', render: (m) => Number(m.cgpa || 0).toFixed(2) },
+            { key: 'earnedEcts', label: 'ECTS' },
+            {
+              key: 'attendanceRate',
+              label: 'ATTENDANCE',
+              render: (m) => (
+                <span className={`status-badge ${m.isDefaulter ? 'fail' : 'active'}`}>
+                  {m.attendanceRate}%{m.isDefaulter ? ' · DEFAULTER' : ''}
+                </span>
+              ),
+            },
+            {
+              key: 'activeHoldsCount',
+              label: 'HOLDS',
+              render: (m) => m.activeHoldsCount > 0 ? <span className="status-badge fail">{m.activeHoldsCount} Active</span> : 'Clear',
+            },
+          ]}
+          rows={mentees}
+        />
+      </section>
 
       <section className="panel data-panel">
         <div className="panel-heading"><div><span className="eyebrow">MENTEE LEAVE REQUESTS</span><h2>Advisor Approval Queue</h2></div><span className="record-count">{leaveReqs.length} requests</span></div>

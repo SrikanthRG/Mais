@@ -256,12 +256,19 @@ router.post('/api/exams/lecturer/marks/lock', authenticate, requireModuleActive(
 router.post('/api/exams/ao/marks/unlock', authenticate, requireModuleActive('exams'), allowRoles('academic_office', 'admin'), (req, res) => {
   const courseId = requiredText(req.body.courseId, 'Course ID', 80);
   const reason = requiredText(req.body.reason, 'Unlock reason', 300);
+  const prevCount = db.prepare("SELECT COUNT(*) AS c FROM student_marks WHERE course_id = ? AND state IN ('LOCKED', 'MODERATED')").get(courseId).c;
   const info = db.prepare(`
     UPDATE student_marks
     SET state = 'DRAFT', unlocked_reason = ?
     WHERE course_id = ? AND state IN ('LOCKED', 'MODERATED')
   `).run(reason, courseId);
-  auditEvent(req, { action: 'MARKS_UNLOCKED', resourceType: 'student_marks', resourceId: courseId, statusCode: 200, details: { reason, unlockedCount: info.changes } });
+  auditEvent(req, {
+    action: 'MARKS_UNLOCKED',
+    resourceType: 'student_marks',
+    resourceId: courseId,
+    statusCode: 200,
+    details: { beforeState: { state: 'LOCKED', count: prevCount }, afterState: { state: 'DRAFT', count: info.changes }, reason, unlockedCount: info.changes },
+  });
   res.json({ unlockedCount: info.changes, state: 'DRAFT' });
 });
 
@@ -272,16 +279,28 @@ router.post('/api/exams/ao/marks/moderate', authenticate, requireModuleActive('e
     return fail(res, 400, 'Moderation adjustment must be between -20 and +20 points.');
   }
   let count = 0;
+  let sampleBefore = null;
+  let sampleAfter = null;
   db.transaction(() => {
-    const locked = db.prepare("SELECT id, score, max_score FROM student_marks WHERE course_id = ? AND state = 'LOCKED'").all(courseId);
+    const locked = db.prepare("SELECT id, student_id AS studentId, score, max_score FROM student_marks WHERE course_id = ? AND state = 'LOCKED'").all(courseId);
     const upd = db.prepare("UPDATE student_marks SET score = ?, state = 'MODERATED', moderated_by = ?, moderated_at = CURRENT_TIMESTAMP WHERE id = ?");
     for (const row of locked) {
       const nextScore = Math.max(0, Math.min(row.max_score, row.score + bonusPoints));
+      if (!sampleBefore) {
+        sampleBefore = { studentId: row.studentId, score: row.score, state: 'LOCKED' };
+        sampleAfter = { studentId: row.studentId, score: nextScore, state: 'MODERATED' };
+      }
       upd.run(nextScore, req.account.id, row.id);
       count += 1;
     }
   })();
-  auditEvent(req, { action: 'MARKS_MODERATED', resourceType: 'student_marks', resourceId: courseId, statusCode: 200, details: { bonusPoints, moderatedCount: count } });
+  auditEvent(req, {
+    action: 'MARKS_MODERATED',
+    resourceType: 'student_marks',
+    resourceId: courseId,
+    statusCode: 200,
+    details: { beforeState: sampleBefore, afterState: sampleAfter, bonusPoints, moderatedCount: count },
+  });
   res.json({ moderatedCount: count, state: 'MODERATED' });
 });
 
@@ -413,6 +432,28 @@ router.get('/api/exams/schedules', authenticate, requireModuleActive('exams'), (
   res.json(rows);
 });
 
+function findFreeExamRooms({ examDate, startTime, endTime }) {
+  const booked = db.prepare(`
+    SELECT room_code FROM exam_schedules
+    WHERE exam_date = ? AND start_time < ? AND end_time > ?
+  `).all(examDate, endTime, startTime).map((r) => r.room_code);
+  const bookedSet = new Set(booked);
+  return db.prepare(`
+    SELECT id, code, building, room_type AS roomType, capacity
+    FROM rooms WHERE active = 1 ORDER BY capacity DESC, code
+  `).all().filter((r) => !bookedSet.has(r.code));
+}
+
+router.get('/api/exams/free-rooms', authenticate, requireModuleActive('exams'), allowRoles('lecturer', 'academic_office', 'admin'), (req, res) => {
+  const examDate = String(req.query.date || '');
+  const startTime = String(req.query.startTime || '09:00');
+  const endTime = String(req.query.endTime || '11:00');
+  if (!validDate(examDate) || !validTime(startTime) || !validTime(endTime) || endTime <= startTime) {
+    return fail(res, 400, 'Provide valid date, startTime, and endTime.');
+  }
+  res.json({ date: examDate, startTime, endTime, rooms: findFreeExamRooms({ examDate, startTime, endTime }).slice(0, 12) });
+});
+
 function createExamScheduleHandler(req, res) {
   const courseId = requiredText(req.body.courseId, 'Course ID', 80);
   const termType = requiredText(req.body.termType || 'WT', 'Term type', 5).toUpperCase();
@@ -449,13 +490,16 @@ function createExamScheduleHandler(req, res) {
       AND (room_code = ? OR (? IS NOT NULL AND lecturer_id = ?))
     LIMIT 1
   `).get(examDate, endTime, startTime, room.code, lecId, lecId);
-  if (clash) return fail(res, 409, 'Exam schedule conflicts with an existing exam in this room or for this lecturer.', 'EXAM_SCHEDULE_CONFLICT');
+  if (clash) {
+    const suggestions = findFreeExamRooms({ examDate, startTime, endTime }).slice(0, 6);
+    return fail(res, 409, 'Exam schedule conflicts with an existing exam in this room or for this lecturer.', 'EXAM_SCHEDULE_CONFLICT', { suggestions });
+  }
 
   const r = db.prepare(`
     INSERT INTO exam_schedules (course_id, term_type, exam_date, start_time, end_time, room_id, room_code, lecturer_id, exam_type, created_by)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(courseId, termType, examDate, startTime, endTime, room.id, room.code, lecId, examType, req.account.id);
-  auditEvent(req, { action: 'EXAM_SCHEDULED', resourceType: 'exam_schedules', resourceId: courseId, statusCode: 201, details: { examDate, termType } });
+  auditEvent(req, { action: 'EXAM_SCHEDULED', resourceType: 'exam_schedules', resourceId: courseId, statusCode: 201, details: { examDate, termType, roomCode: room.code } });
   res.status(201).json({ id: Number(r.lastInsertRowid) });
 }
 
@@ -469,6 +513,7 @@ router.delete('/api/exams/schedules/:id', authenticate, requireModuleActive('exa
     return fail(res, 403, 'You can only delete your own exam schedules.');
   }
   db.prepare('DELETE FROM exam_schedules WHERE id = ?').run(row.id);
+  auditEvent(req, { action: 'EXAM_SCHEDULE_DELETED', resourceType: 'exam_schedules', resourceId: String(row.id), statusCode: 200, details: { beforeState: { courseId: row.course_id, examDate: row.exam_date, roomCode: row.room_code } } });
   res.json({ deleted: true });
 });
 

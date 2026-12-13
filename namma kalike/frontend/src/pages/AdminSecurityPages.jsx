@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { downloadFile, request, uploadForm } from '../api.js';
-import { CreateForm, DataTable, Loading, Notice, PageHeading, TabBar } from '../components/SharedUi.jsx';
+import { CreateForm, DataTable, Loading, Metric, Notice, PageHeading, TabBar } from '../components/SharedUi.jsx';
 
 const FACULTY_CODE_MAP = {
   Informatics: 'IM',
@@ -374,7 +374,7 @@ export function AccountsPage({ onSessionReplaced }) {
           <div className="panel-heading"><div><span className="eyebrow">CREDENTIAL RECOVERY</span><h2>Reset Password &amp; Revoke Sessions</h2></div></div>
           <div className="form-grid">
             <div className="field"><label>Target User ID</label><input value={resetId} onChange={(e) => setResetId(e.target.value)} placeholder="e.g. 4NK25IM002" required /></div>
-            <div className="field"><label>New Password (min 8 chars)</label><input type="password" minLength={8} value={resetPass} onChange={(e) => setResetPass(e.target.value)} required /></div>
+            <div className="field"><label>New Password (8+ chars, upper, lower, digit &amp; symbol)</label><input type="password" minLength={8} value={resetPass} onChange={(e) => setResetPass(e.target.value)} required /></div>
           </div>
           <button type="submit" className="button button-danger button-sm">Reset &amp; Force-Logout User</button>
         </form>
@@ -580,28 +580,51 @@ export function AdminSessionsPage() {
 export function AdminAuditPage() {
   const [logs, setLogs] = useState([]);
   const [verifyRes, setVerifyRes] = useState(null);
+  const [actorFilter, setActorFilter] = useState('');
+  const [actionFilter, setActionFilter] = useState('');
+  const [resourceFilter, setResourceFilter] = useState('');
+  const [fromDate, setFromDate] = useState('');
+  const [toDate, setToDate] = useState('');
+  const [inspectedLog, setInspectedLog] = useState(null);
   const [error, setError] = useState('');
 
-  async function reload() {
-    try { setLogs(await request('/iam/audit-logs')); } catch (e) { setError(e.message); }
+  function buildQuery() {
+    const p = new URLSearchParams();
+    if (actorFilter.trim()) p.set('actor', actorFilter.trim());
+    if (actionFilter.trim()) p.set('action', actionFilter.trim());
+    if (resourceFilter.trim()) p.set('resourceType', resourceFilter.trim());
+    if (fromDate) p.set('fromDate', fromDate);
+    if (toDate) p.set('toDate', toDate);
+    const s = p.toString();
+    return s ? `?${s}` : '';
   }
-  useEffect(() => { reload(); }, []);
+
+  async function reload() {
+    try { setLogs(await request(`/iam/audit-logs${buildQuery()}`)); } catch (e) { setError(e.message); }
+  }
+  useEffect(() => { reload(); }, [actorFilter, actionFilter, resourceFilter, fromDate, toDate]);
 
   async function verifyChain() {
     setError('');
     try { setVerifyRes(await request('/iam/audit-logs/verify')); } catch (e) { setError(e.message); }
   }
 
+  function parseDetails(raw) {
+    try { return JSON.parse(raw || '{}'); } catch { return { raw }; }
+  }
+
+  const parsedInspect = inspectedLog ? parseDetails(inspectedLog.detailsJson) : null;
+
   return (
     <div className="page-stack">
       <PageHeading
         eyebrow="TAMPER-EVIDENT HASH CHAIN"
         title="SHA-256 Audit Logs & Integrity"
-        description="Immutable SQLite audit trail protected by BEFORE UPDATE/DELETE triggers with SHA-256 chain verification and CSV export."
+        description="Immutable SQLite audit trail protected by BEFORE UPDATE/DELETE triggers, before/after state diffing, SHA-256 verification, and CSV export."
         actions={
           <div className="form-actions">
             <button type="button" className="button button-primary button-sm" onClick={verifyChain}>Verify SHA-256 Chain</button>
-            <button type="button" className="button button-secondary button-sm" onClick={() => downloadFile('/iam/audit-logs/export', 'audit-logs.csv')}>Export Safe CSV ↓</button>
+            <button type="button" className="button button-secondary button-sm" onClick={() => downloadFile(`/iam/audit-logs/export${buildQuery()}`, 'audit-logs.csv')}>Export Safe CSV ↓</button>
           </div>
         }
       />
@@ -612,14 +635,45 @@ export function AdminAuditPage() {
           message={verifyRes.valid ? `Audit Chain Integrity VERIFIED across ${verifyRes.totalEntries} entries.` : `Audit Chain Broken at seq ${verifyRes.brokenAtSeq}: ${verifyRes.reason}`}
         />
       )}
+
+      <section className="panel">
+        <div className="form-grid">
+          <div className="field"><label>Actor ID</label><input value={actorFilter} onChange={(e) => setActorFilter(e.target.value)} placeholder="e.g. ADMIN001" /></div>
+          <div className="field"><label>Action Filter</label><input value={actionFilter} onChange={(e) => setActionFilter(e.target.value)} placeholder="e.g. MARKS_UNLOCKED" /></div>
+          <div className="field"><label>Resource Type</label><input value={resourceFilter} onChange={(e) => setResourceFilter(e.target.value)} placeholder="e.g. accounts, student_marks" /></div>
+          <div className="field"><label>From Date</label><input type="date" value={fromDate} onChange={(e) => setFromDate(e.target.value)} /></div>
+          <div className="field"><label>To Date</label><input type="date" value={toDate} onChange={(e) => setToDate(e.target.value)} /></div>
+        </div>
+        {(actorFilter || actionFilter || resourceFilter || fromDate || toDate) && (
+          <button type="button" className="button button-secondary button-sm" onClick={() => { setActorFilter(''); setActionFilter(''); setResourceFilter(''); setFromDate(''); setToDate(''); }}>Clear Filters</button>
+        )}
+      </section>
+
+      {inspectedLog && (
+        <section className="panel audit-diff-panel">
+          <div className="panel-heading">
+            <div><span className="eyebrow">EVENT DIFF INSPECTOR · SEQ #{inspectedLog.seq}</span><h2>{inspectedLog.action} on {inspectedLog.resourceType} ({inspectedLog.resourceId})</h2></div>
+            <button type="button" className="button button-secondary button-sm" onClick={() => setInspectedLog(null)}>Close</button>
+          </div>
+          <div className="audit-diff-grid">
+            <div><small className="muted">BEFORE STATE</small><pre className="audit-json-pre">{JSON.stringify(parsedInspect?.beforeState ?? null, null, 2)}</pre></div>
+            <div><small className="muted">AFTER STATE / PAYLOAD</small><pre className="audit-json-pre">{JSON.stringify(parsedInspect?.afterState ?? parsedInspect, null, 2)}</pre></div>
+          </div>
+        </section>
+      )}
+
       <section className="panel data-panel">
-        <div className="panel-heading"><div><span className="eyebrow">IMMUTABLE LOGS</span><h2>Recent Events</h2></div></div>
+        <div className="panel-heading"><div><span className="eyebrow">IMMUTABLE LOGS</span><h2>Recent Events</h2></div><span className="record-count">{logs.length} matching</span></div>
         <DataTable columns={[
           { key: 'seq', label: 'SEQ' }, { key: 'timestamp', label: 'TIMESTAMP' },
           { key: 'actorId', label: 'ACTOR' }, { key: 'action', label: 'ACTION' },
           { key: 'resourceType', label: 'RESOURCE' }, { key: 'resourceId', label: 'TARGET' },
           { key: 'entryHash', label: 'HASH', render: (r) => <span className="mono-code">{String(r.entryHash).slice(0, 12)}…</span> },
-        ]} rows={logs} />
+        ]} rows={logs} actions={(row) => (
+          <button type="button" className="button button-secondary button-sm" onClick={() => setInspectedLog(inspectedLog?.id === row.id ? null : row)}>
+            {inspectedLog?.id === row.id ? 'Hide Diff' : 'Inspect Diff'}
+          </button>
+        )} />
       </section>
     </div>
   );
@@ -629,6 +683,8 @@ export function AdminSystemPage() {
   const [modules, setModules] = useState([]);
   const [backups, setBackups] = useState([]);
   const [settings, setSettings] = useState([]);
+  const [health, setHealth] = useState(null);
+  const [loginMonitor, setLoginMonitor] = useState({ attempts: [], lockedUsers: [] });
   const [settingKey, setSettingKey] = useState('session_idle_minutes');
   const [settingVal, setSettingVal] = useState('30');
   const [error, setError] = useState('');
@@ -636,15 +692,30 @@ export function AdminSystemPage() {
 
   async function reload() {
     try {
-      const [m, b, s] = await Promise.all([
-        request('/iam/modules'), request('/iam/backups'), request('/iam/system-settings'),
+      const [m, b, s, h, lm] = await Promise.all([
+        request('/iam/modules'),
+        request('/iam/backups'),
+        request('/iam/system-settings'),
+        request('/iam/health'),
+        request('/iam/login-attempts'),
       ]);
       setModules(m);
       setBackups(b);
       setSettings(s);
+      setHealth(h);
+      setLoginMonitor(lm);
     } catch (e) { setError(e.message); }
   }
   useEffect(() => { reload(); }, []);
+
+  async function unlockAccount(userId) {
+    setError(''); setSuccess('');
+    try {
+      await request(`/iam/users/${encodeURIComponent(userId)}/unlock`, { method: 'POST', body: JSON.stringify({}) });
+      setSuccess(`Account ${userId} unlocked and failure counter reset.`);
+      await reload();
+    } catch (e) { setError(e.message); }
+  }
 
   async function toggleMaintenance(mod) {
     setError(''); setSuccess('');
@@ -670,13 +741,42 @@ export function AdminSystemPage() {
   return (
     <div className="page-stack">
       <PageHeading
-        eyebrow="FAULT ISOLATION & RECOVERY"
-        title="Module Maintenance, WAL Backups & Settings"
-        description="Toggle secondary module 503 maintenance (IAM is protected), trigger online SQLite WAL backups, and manage encrypted SystemSettings."
-        actions={<button type="button" className="button button-primary button-sm" onClick={createBackup}>Create Online WAL Backup →</button>}
+        eyebrow="FAULT ISOLATION, TELEMETRY & RECOVERY"
+        title="System Health, Login Monitor & WAL Backups"
+        description="Inspect SQLite WAL telemetry, unlock locked accounts, toggle secondary module 503 maintenance, and manage encrypted SystemSettings."
+        actions={
+          <div className="form-actions">
+            <button type="button" className="button button-secondary button-sm" onClick={reload}>Refresh Metrics</button>
+            <button type="button" className="button button-primary button-sm" onClick={createBackup}>Create Online WAL Backup →</button>
+          </div>
+        }
       />
       {error && <Notice message={error} />}
       {success && <Notice success message={success} />}
+
+      {health && (
+        <section className="metric-grid">
+          <Metric icon="⏱" tint="blue" label="Server Uptime" value={`${Math.floor(health.uptimeSeconds / 60)}m ${health.uptimeSeconds % 60}s`} note="Node runtime healthy" />
+          <Metric icon="▣" tint="green" label={`SQLite (${health.database?.journalMode})`} value={`${Math.round((health.database?.sizeBytes || 0) / 1024)} KB`} note={health.database?.path} />
+          <Metric icon="◆" tint="violet" label="Active Sessions" value={health.security?.activeSessions ?? 0} note="Max 3 per user / 30m idle" />
+          <Metric icon="⚠" tint="amber" label="24h Failed Logins" value={`${health.security?.failedLogins24h ?? 0} (${health.security?.lockedAccounts ?? 0} locked)`} note={health.security?.passwordPolicy} />
+        </section>
+      )}
+
+      {loginMonitor.lockedUsers?.length > 0 && (
+        <section className="panel data-panel">
+          <div className="panel-heading"><div><span className="eyebrow">LOCKOUT RECOVERY</span><h2>Temporarily Locked Accounts</h2></div></div>
+          <DataTable
+            columns={[
+              { key: 'id', label: 'PORTAL ID' }, { key: 'name', label: 'NAME' },
+              { key: 'role', label: 'ROLE' }, { key: 'failedAttempts', label: 'FAILED' },
+              { key: 'lockedUntil', label: 'LOCKED UNTIL' },
+            ]}
+            rows={loginMonitor.lockedUsers}
+            actions={(u) => <button type="button" className="button button-primary button-sm" onClick={() => unlockAccount(u.id)}>Unlock →</button>}
+          />
+        </section>
+      )}
 
       <section className="panel data-panel">
         <div className="panel-heading"><div><span className="eyebrow">503 FAULT ISOLATION</span><h2>Module States (IAM Locked ON)</h2></div></div>
@@ -692,6 +792,18 @@ export function AdminSystemPage() {
               {m.maintenanceMode ? 'Restore Online' : 'Enable 503 Maintenance'}
             </button>
           )}
+        />
+      </section>
+
+      <section className="panel data-panel">
+        <div className="panel-heading"><div><span className="eyebrow">SECURITY TELEMETRY</span><h2>Recent Authentication Attempts</h2></div><span className="record-count">{loginMonitor.attempts?.length || 0} recent</span></div>
+        <DataTable
+          columns={[
+            { key: 'createdAt', label: 'TIMESTAMP' }, { key: 'identifier', label: 'PORTAL ID' },
+            { key: 'ipAddress', label: 'IP' }, { key: 'reason', label: 'OUTCOME' },
+            { key: 'success', label: 'STATUS', render: (a) => <span className={`status-badge ${a.success ? 'active' : 'fail'}`}>{a.success ? 'OK' : 'DENIED'}</span> },
+          ]}
+          rows={(loginMonitor.attempts || []).slice(0, 25)}
         />
       </section>
 

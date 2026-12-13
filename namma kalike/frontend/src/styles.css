@@ -463,6 +463,31 @@ td:last-child, th:last-child { padding-right: 21px; }
 .status-badge.unpaid, .status-badge.rejected, .status-badge.fail, .status-badge.revoked { background: #fff0ef; color: #bb5c53; }
 .status-badge.waived, .status-badge.academic_office, .status-badge.id_admin { background: #edf4fc; color: #3679b3; }
 
+/* MAIS_08-12 Calendar Hierarchy, Audit Diff & Telemetry Extensions */
+.cal-overview-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 12px; }
+.cal-month-card { display: grid; gap: 6px; padding: 14px; border: 1px solid #e2e8f0; border-radius: 10px; background: #fff; text-align: left; transition: border-color .16s ease, box-shadow .16s ease; }
+.cal-month-card:hover { border-color: #2874bd; box-shadow: 0 6px 16px rgba(18, 52, 90, .08); }
+.cal-month-card.exam { border-color: #f3c4bd; background: #fffaf9; }
+.cal-month-counts { display: flex; flex-wrap: wrap; gap: 6px; font-size: 10px; color: #526379; }
+
+.cal-grid-wrap { overflow-x: auto; }
+.cal-grid { display: grid; grid-template-columns: repeat(7, minmax(110px, 1fr)); border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden; background: #fff; }
+.cal-dow { padding: 8px 10px; border-bottom: 1px solid #e2e8f0; border-right: 1px solid #eef2f6; background: #f8fafc; font-size: 10px; font-weight: 700; color: #4b5c70; text-align: center; }
+.cal-dow:last-child { border-right: 0; }
+.cal-cell { min-height: 92px; padding: 6px; border-right: 1px solid #eef2f6; border-bottom: 1px solid #eef2f6; display: flex; flex-direction: column; gap: 4px; background: #fff; }
+.cal-cell.outside { background: #f9fbfd; color: #9aa7b8; }
+.cal-cell-num { font-size: 10px; font-weight: 700; color: #12345a; }
+.cal-cell.outside .cal-cell-num { color: #9aa7b8; }
+.cal-pill { padding: 3px 5px; border-radius: 4px; font-size: 9.5px; line-height: 1.25; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cal-pill.class { background: #edf5fd; color: #12345a; border-left: 2px solid #2874bd; }
+.cal-pill.exam { background: #fff0ef; color: #9c2b23; border-left: 2px solid #c53030; }
+.cal-pill.academic { background: #eaf7ef; color: #246842; border-left: 2px solid #368258; }
+.cal-pill.holiday { background: #fff5e5; color: #9a640b; border-left: 2px solid #b68024; }
+
+.audit-diff-panel { padding: 14px; border: 1px solid #dce5ef; border-radius: 9px; background: #f8fafc; display: grid; gap: 10px; }
+.audit-diff-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
+.audit-json-pre { margin: 0; padding: 10px; border: 1px solid #e2e8f0; border-radius: 7px; background: #fff; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: #12345a; overflow-x: auto; max-height: 200px; }
+
 @media (max-width: 900px) {
   .topbar-search-wrap { display: none; }
   .impersonation-banner { padding: 10px 14px; }

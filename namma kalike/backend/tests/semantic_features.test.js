@@ -660,3 +660,119 @@ test('marks state machine (DRAFT -> LOCKED -> MODERATED -> PUBLISHED), 24h atten
     cleanup.close();
   }
 });
+
+test('MAIS_08-12 enhancements: health telemetry, session fixation, password policy, audit diffs, on-demand syllabus PDF, recurring scheduler & exam free-rooms', async () => {
+  // 1. Public readiness probe
+  const ready = await api('/api/health/ready');
+  assert.equal(ready.status, 200);
+  assert.equal(ready.result.status, 'READY');
+  assert.equal(ready.result.database.journalMode, 'WAL');
+  assert.ok(ready.result.database.sizeBytes > 0);
+
+  const bootAdmin = await loginDirect('ADMIN001', 'admin123');
+  const tempStu = '2NK26EC098';
+  try {
+    // 2. Password complexity enforcement on IAM provisioning
+    const weakCreate = await api('/api/iam/users', {
+      token: bootAdmin.token,
+      method: 'POST',
+      body: { id: tempStu, name: 'Weak Pw Test', role: 'student', degreeLevel: 'bachelor', faculty: 'EC', password: 'weakpassword', email: 'weak98@example.com' },
+    });
+    assert.equal(weakCreate.status, 400);
+    assert.equal(weakCreate.result.code, 'WEAK_PASSWORD');
+
+    const strongCreate = await api('/api/iam/users', {
+      token: bootAdmin.token,
+      method: 'POST',
+      body: { id: tempStu, name: 'Strong Pw Test', role: 'student', degreeLevel: 'bachelor', faculty: 'EC', password: 'Strong@2026!', email: 'strong98@example.com' },
+    });
+    assert.equal(strongCreate.status, 201);
+
+    // 3. Session fixation protection + admin health/login-attempts/unlock
+    const cookieRes1 = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: tempStu, password: 'Strong@2026!' }),
+    });
+    assert.equal(cookieRes1.status, 200);
+    const setCookies1 = cookieRes1.headers.getSetCookie ? cookieRes1.headers.getSetCookie() : [];
+    const sessCookie1 = setCookies1.find((c) => c.startsWith('mais_session=')).split(';')[0];
+
+    // Re-login carrying prior session cookie -> prior session is replaced & revoked
+    const cookieRes2 = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sessCookie1 },
+      body: JSON.stringify({ identifier: tempStu, password: 'Strong@2026!' }),
+    });
+    assert.equal(cookieRes2.status, 200);
+    const oldCheck = await fetch(`${baseUrl}/api/auth/me`, { headers: { Cookie: sessCookie1 } });
+    assert.equal(oldCheck.status, 401);
+
+    // Health telemetry & login attempts & unlock
+    const health = await api('/api/iam/health', { token: bootAdmin.token });
+    assert.equal(health.status, 200);
+    assert.equal(health.result.database.journalMode, 'WAL');
+    assert.ok(typeof health.result.uptimeSeconds === 'number');
+
+    const unlockRes = await api(`/api/iam/users/${tempStu}/unlock`, { token: bootAdmin.token, method: 'POST', body: {} });
+    assert.equal(unlockRes.status, 200);
+    assert.equal(unlockRes.result.unlocked, true);
+
+    const attempts = await api('/api/iam/login-attempts', { token: bootAdmin.token });
+    assert.equal(attempts.status, 200);
+    assert.ok(Array.isArray(attempts.result.attempts));
+
+    // Audit log filter by resourceType & beforeState/afterState diffing on status change
+    await api(`/api/iam/users/${tempStu}/status`, {
+      token: bootAdmin.token,
+      method: 'PATCH',
+      body: { active: false, reason: 'Verify audit diff' },
+    });
+    const logs = await api('/api/iam/audit-logs?action=ACCOUNT_SUSPENDED&resourceType=accounts', { token: bootAdmin.token });
+    assert.equal(logs.status, 200);
+    const foundAudit = logs.result.find((l) => l.resourceId === tempStu);
+    assert.ok(foundAudit);
+    const parsedDetails = JSON.parse(foundAudit.detailsJson);
+    assert.equal(parsedDetails.beforeState.active, true);
+    assert.equal(parsedDetails.afterState.active, false);
+
+    // 4. On-demand generated %PDF syllabus for a course without custom uploaded PDF
+    const lec = await loginDirect('BLEC001', 'lecturer123');
+    const autoPdf = await api('/api/academics/syllabi/bachelor-IM-1-1', { token: lec.token });
+    assert.equal(autoPdf.status, 200);
+    assert.equal(autoPdf.buffer.slice(0, 4).toString('latin1'), '%PDF');
+
+    // 5. Lecturer mentees advising standing & exam free rooms & calendar slots
+    const mentees = await api('/api/academics/lecturer/mentees', { token: lec.token });
+    assert.equal(mentees.status, 200);
+    assert.ok(Array.isArray(mentees.result));
+
+    const freeExam = await api('/api/exams/free-rooms?date=2031-01-20&startTime=09:00&endTime=11:00', { token: lec.token });
+    assert.equal(freeExam.status, 200);
+    assert.ok(freeExam.result.rooms.length > 0);
+
+    const calRes = await api('/api/academics/calendar', { token: lec.token });
+    assert.equal(calRes.status, 200);
+    assert.ok(Array.isArray(calRes.result.timetableSlots));
+
+    // 6. Recurring 2-week scheduler booking & atomic cleanup
+    const freeOpts = await api('/api/academics/scheduler/free-options?date=2032-04-05&startTime=16:00&endTime=17:30&courseId=bachelor-IM-1-1', { token: lec.token });
+    const pickedRoom = freeOpts.result.options[0]?.roomCode;
+    assert.ok(pickedRoom);
+    const recurBook = await api('/api/academics/scheduler/book', {
+      token: lec.token,
+      method: 'POST',
+      body: { courseId: 'bachelor-IM-1-1', date: '2032-04-05', startTime: '16:00', endTime: '17:30', roomCode: pickedRoom, recurringWeeks: 2 },
+    });
+    assert.equal(recurBook.status, 201);
+    assert.equal(recurBook.result.bookedCount, 2);
+    for (const slotId of recurBook.result.ids) {
+      await api(`/api/academics/scheduler/slots/${slotId}`, { token: lec.token, method: 'DELETE' });
+    }
+  } finally {
+    const cleanup = new Database(databasePath);
+    cleanup.prepare('DELETE FROM user_sessions WHERE user_id = ?').run(tempStu);
+    cleanup.prepare('DELETE FROM accounts WHERE id = ?').run(tempStu);
+    cleanup.close();
+  }
+});

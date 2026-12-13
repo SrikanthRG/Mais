@@ -2,11 +2,12 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const express = require('express');
-const { db, backupsDir } = require('../db.js');
+const { db, databasePath, backupsDir } = require('../db.js');
 const { facultyNames, facultyCodes } = require('../seed.js');
 const {
   passwordHash,
   passwordMatches,
+  validatePasswordStrength,
   encryptPii,
   decryptPii,
   encryptSetting,
@@ -35,6 +36,8 @@ const {
   allowRoles,
   rateLimit,
   getClientIp,
+  getUptimeSeconds,
+  revokePriorRequestSession,
 } = require('../middleware.js');
 
 const router = express.Router();
@@ -208,6 +211,7 @@ function loginHandler(req, res) {
     });
   }
 
+  revokePriorRequestSession(req);
   const session = createSession(account.id, req);
   const user = hydrateAccount(account);
   const token = tokenFor(user, session.sessionId);
@@ -261,6 +265,7 @@ function mfaVerifyHandler(req, res) {
     account.mfaEnabled = 1;
   }
 
+  revokePriorRequestSession(req);
   const session = createSession(account.id, req);
   const user = hydrateAccount(account);
   const token = tokenFor(user, session.sessionId);
@@ -584,7 +589,7 @@ router.get('/api/iam/users', authenticate, allowRoles('id_admin', 'academic_offi
   })));
 });
 
-function createAccountCore(body, actor) {
+function createAccountCore(body, actor, { enforceStrongPassword = false } = {}) {
   const id = requiredText(body.id, 'Account ID', 30).toUpperCase();
   const name = requiredText(body.name, 'Name', 100);
   const role = requiredText(body.role, 'Role', 20);
@@ -602,6 +607,10 @@ function createAccountCore(body, actor) {
     throw Object.assign(new Error('Select a valid account role.'), { status: 400 });
   }
   if (password.length < 8) throw Object.assign(new Error('Password must be at least 8 characters.'), { status: 400 });
+  if (enforceStrongPassword) {
+    const check = validatePasswordStrength(password);
+    if (!check.valid) throw Object.assign(new Error(check.reason), { status: 400, code: 'WEAK_PASSWORD' });
+  }
   if (role === 'student' && !['bachelor', 'master'].includes(degreeLevel)) {
     throw Object.assign(new Error('Select a valid student degree level.'), { status: 400 });
   }
@@ -664,11 +673,17 @@ router.post('/api/accounts', authenticate, allowRoles('admin', 'id_admin'), (req
 
 router.post('/api/iam/users', authenticate, allowRoles('id_admin', 'admin'), (req, res) => {
   try {
-    const id = createAccountCore(req.body, req.account);
-    auditEvent(req, { action: 'IAM_USER_CREATED', resourceType: 'accounts', resourceId: id, statusCode: 201, details: { role: req.body.role } });
+    const id = createAccountCore(req.body, req.account, { enforceStrongPassword: true });
+    auditEvent(req, {
+      action: 'IAM_USER_CREATED',
+      resourceType: 'accounts',
+      resourceId: id,
+      statusCode: 201,
+      details: { beforeState: null, afterState: { id, role: req.body.role, active: true } },
+    });
     res.status(201).json({ id });
   } catch (err) {
-    return fail(res, err.status || 400, err.message);
+    return fail(res, err.status || 400, err.message, err.code);
   }
 });
 
@@ -719,7 +734,8 @@ router.post('/api/iam/users/bulk-onboard', authenticate, allowRoles('id_admin', 
 router.post('/api/iam/users/:id/reset-password', authenticate, allowRoles('id_admin', 'admin'), (req, res) => {
   const id = requiredText(req.params.id, 'User ID', 30).toUpperCase();
   const newPassword = requiredText(req.body.newPassword, 'New password', 100);
-  if (newPassword.length < 8) return fail(res, 400, 'Password must be at least 8 characters.');
+  const pwCheck = validatePasswordStrength(newPassword);
+  if (!pwCheck.valid) return fail(res, 400, pwCheck.reason, 'WEAK_PASSWORD');
   const target = db.prepare('SELECT id FROM accounts WHERE id = ?').get(id);
   if (!target) return fail(res, 404, 'User not found.');
 
@@ -735,12 +751,28 @@ router.post('/api/iam/users/:id/reset-password', authenticate, allowRoles('id_ad
   res.json({ reset: true, sessionsRevoked: true });
 });
 
+router.post('/api/iam/users/:id/unlock', authenticate, allowRoles('id_admin', 'admin'), (req, res) => {
+  const id = requiredText(req.params.id, 'User ID', 30).toUpperCase();
+  const target = db.prepare('SELECT id, failed_attempts AS failedAttempts, locked_until AS lockedUntil FROM accounts WHERE id = ?').get(id);
+  if (!target) return fail(res, 404, 'User not found.');
+  db.prepare('UPDATE accounts SET failed_attempts = 0, locked_until = NULL WHERE id = ?').run(id);
+  auditEvent(req, {
+    action: 'ACCOUNT_UNLOCKED',
+    resourceType: 'accounts',
+    resourceId: id,
+    statusCode: 200,
+    details: { beforeState: { failedAttempts: target.failedAttempts, lockedUntil: target.lockedUntil }, afterState: { failedAttempts: 0, lockedUntil: null } },
+  });
+  res.json({ unlocked: true, id });
+});
+
 router.patch('/api/iam/users/:id/status', authenticate, allowRoles('id_admin', 'admin'), (req, res) => {
   const id = requiredText(req.params.id, 'User ID', 30).toUpperCase();
   const active = Boolean(req.body.active);
   if (id === req.account.id && !active) return fail(res, 400, 'Cannot suspend your own account.');
-  const target = db.prepare('SELECT role FROM accounts WHERE id = ?').get(id);
+  const target = db.prepare('SELECT role, active FROM accounts WHERE id = ?').get(id);
   if (!target) return fail(res, 404, 'User not found.');
+  const reason = typeof req.body.reason === 'string' ? req.body.reason.trim().slice(0, 200) : '';
   db.transaction(() => {
     db.prepare('UPDATE accounts SET active = ?, locked_until = NULL, failed_attempts = 0 WHERE id = ?').run(active ? 1 : 0, id);
     if (!active) {
@@ -748,7 +780,13 @@ router.patch('/api/iam/users/:id/status', authenticate, allowRoles('id_admin', '
         .run(new Date().toISOString(), id);
     }
   })();
-  auditEvent(req, { action: active ? 'ACCOUNT_ACTIVATED' : 'ACCOUNT_SUSPENDED', resourceType: 'accounts', resourceId: id, statusCode: 200 });
+  auditEvent(req, {
+    action: active ? 'ACCOUNT_ACTIVATED' : 'ACCOUNT_SUSPENDED',
+    resourceType: 'accounts',
+    resourceId: id,
+    statusCode: 200,
+    details: { beforeState: { active: Boolean(target.active) }, afterState: { active }, reason },
+  });
   res.json({ updated: true, active });
 });
 
@@ -758,11 +796,17 @@ router.patch('/api/iam/users/:id/role', authenticate, allowRoles('id_admin', 'ad
   if (!['student', 'lecturer', 'admin', 'academic_office', 'id_admin'].includes(role)) {
     return fail(res, 400, 'Invalid role.');
   }
-  const target = db.prepare('SELECT id, mfa_secret_enc FROM accounts WHERE id = ?').get(id);
+  const target = db.prepare('SELECT id, role AS oldRole, mfa_secret_enc FROM accounts WHERE id = ?').get(id);
   if (!target) return fail(res, 404, 'User not found.');
   const mfaSecretEnc = target.mfa_secret_enc || (['academic_office', 'id_admin'].includes(role) ? encryptSetting(generateTotpSecret()) : null);
   db.prepare('UPDATE accounts SET role = ?, mfa_secret_enc = ? WHERE id = ?').run(role, mfaSecretEnc, id);
-  auditEvent(req, { action: 'USER_ROLE_CHANGED', resourceType: 'accounts', resourceId: id, statusCode: 200, details: { role } });
+  auditEvent(req, {
+    action: 'USER_ROLE_CHANGED',
+    resourceType: 'accounts',
+    resourceId: id,
+    statusCode: 200,
+    details: { beforeState: { role: target.oldRole }, afterState: { role } },
+  });
   res.json({ updated: true, role });
 });
 
@@ -1026,14 +1070,24 @@ router.post('/api/iam/impersonate/stop', authenticate, (req, res) => {
 });
 
 // --- Audit Logs, Hash Chain Verification & Sanitized Export ---
-router.get('/api/iam/audit-logs', authenticate, allowRoles('id_admin', 'admin'), (req, res) => {
-  const actor = typeof req.query.actor === 'string' ? req.query.actor.trim().toUpperCase() : '';
-  const action = typeof req.query.action === 'string' ? req.query.action.trim().toUpperCase() : '';
+function buildAuditFilterQuery(query) {
+  const actor = typeof query.actor === 'string' ? query.actor.trim().toUpperCase() : '';
+  const action = typeof query.action === 'string' ? query.action.trim().toUpperCase() : '';
+  const resourceType = typeof query.resourceType === 'string' ? query.resourceType.trim().toLowerCase() : '';
+  const fromDate = typeof query.fromDate === 'string' ? query.fromDate.trim() : '';
+  const toDate = typeof query.toDate === 'string' ? query.toDate.trim() : '';
   const clauses = [];
   const params = [];
-  if (actor) { clauses.push('actor_id = ?'); params.push(actor); }
-  if (action) { clauses.push('action LIKE ?'); params.push(`%${action}%`); }
-  const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+  if (actor) { clauses.push('UPPER(actor_id) LIKE ?'); params.push(`%${actor}%`); }
+  if (action) { clauses.push('UPPER(action) LIKE ?'); params.push(`%${action}%`); }
+  if (resourceType) { clauses.push('LOWER(resource_type) LIKE ?'); params.push(`%${resourceType}%`); }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(fromDate)) { clauses.push('substr(timestamp, 1, 10) >= ?'); params.push(fromDate); }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(toDate)) { clauses.push('substr(timestamp, 1, 10) <= ?'); params.push(toDate); }
+  return { where: clauses.length ? `WHERE ${clauses.join(' AND ')}` : '', params };
+}
+
+router.get('/api/iam/audit-logs', authenticate, allowRoles('id_admin', 'admin'), (req, res) => {
+  const { where, params } = buildAuditFilterQuery(req.query);
   const rows = db.prepare(`
     SELECT id, seq, timestamp, actor_id AS actorId, actor_role AS actorRole,
       impersonator_id AS impersonatorId, action, resource_type AS resourceType,
@@ -1063,13 +1117,14 @@ router.get('/api/iam/audit-logs/verify', authenticate, allowRoles('id_admin', 'a
 });
 
 router.get('/api/iam/audit-logs/export', authenticate, allowRoles('id_admin', 'admin'), (req, res) => {
+  const { where, params } = buildAuditFilterQuery(req.query);
   const rows = db.prepare(`
     SELECT seq, timestamp, actor_id AS actorId, actor_role AS actorRole,
       impersonator_id AS impersonatorId, action, resource_type AS resourceType,
       resource_id AS resourceId, status_code AS statusCode, ip_address AS ipAddress,
       details_json AS detailsJson, entry_hash AS entryHash
-    FROM audit_logs ORDER BY seq DESC LIMIT 1000
-  `).all();
+    FROM audit_logs ${where} ORDER BY seq DESC LIMIT 1000
+  `).all(...params);
   const csv = toSafeCsv([
     { key: 'seq', label: 'Seq' },
     { key: 'timestamp', label: 'Timestamp' },
@@ -1089,7 +1144,53 @@ router.get('/api/iam/audit-logs/export', authenticate, allowRoles('id_admin', 'a
   res.send(csv);
 });
 
-// --- Module Maintenance Mode & Backups & SystemSettings ---
+// --- Module Maintenance Mode, System Telemetry, Login Attempts, Backups & SystemSettings ---
+router.get('/api/iam/health', authenticate, allowRoles('id_admin', 'admin'), (req, res) => {
+  const journalRow = db.prepare('PRAGMA journal_mode').get();
+  const dbSizeBytes = fs.existsSync(databasePath) ? fs.statSync(databasePath).size : 0;
+  const nowIso = new Date().toISOString();
+  const cutoff24h = new Date(Date.now() - 24 * 3600_000).toISOString();
+  const activeSessions = db.prepare('SELECT COUNT(*) AS c FROM user_sessions WHERE revoked_at IS NULL AND expires_at > ?').get(nowIso).c;
+  const failedLogins24h = db.prepare('SELECT COUNT(*) AS c FROM login_attempts WHERE success = 0 AND created_at >= ?').get(cutoff24h).c;
+  const lockedAccounts = db.prepare('SELECT COUNT(*) AS c FROM accounts WHERE locked_until IS NOT NULL AND locked_until > ?').get(nowIso).c;
+  const backupCount = fs.readdirSync(backupsDir).filter((f) => f.endsWith('.sqlite')).length;
+  const modules = db.prepare('SELECT module_name AS moduleName, maintenance_mode AS maintenanceMode FROM module_states ORDER BY module_name').all();
+
+  res.json({
+    uptimeSeconds: getUptimeSeconds(),
+    database: {
+      path: path.basename(databasePath),
+      sizeBytes: dbSizeBytes,
+      journalMode: String(journalRow?.journal_mode || 'unknown').toUpperCase(),
+    },
+    security: {
+      activeSessions,
+      failedLogins24h,
+      lockedAccounts,
+      passwordPolicy: 'Min 8 chars, upper, lower, digit, special char',
+    },
+    backupCount,
+    modules: modules.map((m) => ({ moduleName: m.moduleName, maintenanceMode: Boolean(m.maintenanceMode) })),
+  });
+});
+
+router.get('/api/iam/login-attempts', authenticate, allowRoles('id_admin', 'admin'), (req, res) => {
+  const attempts = db.prepare(`
+    SELECT id, identifier, ip_address AS ipAddress, success, reason, created_at AS createdAt
+    FROM login_attempts
+    ORDER BY id DESC
+    LIMIT 100
+  `).all().map((a) => ({ ...a, success: Boolean(a.success) }));
+  const nowIso = new Date().toISOString();
+  const lockedUsers = db.prepare(`
+    SELECT id, name, role, failed_attempts AS failedAttempts, locked_until AS lockedUntil
+    FROM accounts
+    WHERE locked_until IS NOT NULL AND locked_until > ?
+    ORDER BY locked_until DESC
+  `).all(nowIso);
+  res.json({ attempts, lockedUsers });
+});
+
 router.get('/api/iam/modules', authenticate, allowRoles('id_admin', 'admin', 'academic_office'), (req, res) => {
   res.json(db.prepare(`
     SELECT module_name AS moduleName, maintenance_mode AS maintenanceMode,
@@ -1106,13 +1207,20 @@ router.patch('/api/iam/modules/:name', authenticate, allowRoles('id_admin', 'adm
   if (!['academics', 'exams', 'finance'].includes(name)) {
     return fail(res, 404, 'Module not found.');
   }
+  const prev = db.prepare('SELECT maintenance_mode AS maintenanceMode, maintenance_reason AS maintenanceReason FROM module_states WHERE module_name = ?').get(name);
   const maintenanceMode = Boolean(req.body.maintenanceMode);
   const reason = typeof req.body.reason === 'string' ? req.body.reason.trim().slice(0, 200) : '';
   db.prepare(`
     UPDATE module_states SET maintenance_mode = ?, maintenance_reason = ?, updated_at = CURRENT_TIMESTAMP, updated_by = ?
     WHERE module_name = ?
   `).run(maintenanceMode ? 1 : 0, reason, req.account.id, name);
-  auditEvent(req, { action: 'MODULE_MAINTENANCE_TOGGLED', resourceType: 'module_states', resourceId: name, statusCode: 200, details: { maintenanceMode, reason } });
+  auditEvent(req, {
+    action: 'MODULE_MAINTENANCE_TOGGLED',
+    resourceType: 'module_states',
+    resourceId: name,
+    statusCode: 200,
+    details: { beforeState: { maintenanceMode: Boolean(prev?.maintenanceMode), reason: prev?.maintenanceReason || '' }, afterState: { maintenanceMode, reason } },
+  });
   res.json({ moduleName: name, maintenanceMode, maintenanceReason: reason });
 });
 
@@ -1174,6 +1282,7 @@ router.patch('/api/iam/system-settings', authenticate, allowRoles('id_admin', 'a
   const value = String(req.body.value ?? '').trim();
   const isSensitive = Boolean(req.body.isSensitive);
   const description = typeof req.body.description === 'string' ? req.body.description.trim().slice(0, 200) : '';
+  const prev = db.prepare('SELECT value_enc AS valueEnc, is_sensitive AS isSensitive FROM system_settings WHERE key = ?').get(key);
   const storedVal = isSensitive ? encryptSetting(value) : value;
   db.prepare(`
     INSERT INTO system_settings (key, value_enc, is_sensitive, description, updated_at, updated_by)
@@ -1185,7 +1294,16 @@ router.patch('/api/iam/system-settings', authenticate, allowRoles('id_admin', 'a
       updated_at = CURRENT_TIMESTAMP,
       updated_by = excluded.updated_by
   `).run(key, storedVal, isSensitive ? 1 : 0, description, req.account.id);
-  auditEvent(req, { action: 'SYSTEM_SETTING_UPDATED', resourceType: 'system_settings', resourceId: key, statusCode: 200 });
+  auditEvent(req, {
+    action: 'SYSTEM_SETTING_UPDATED',
+    resourceType: 'system_settings',
+    resourceId: key,
+    statusCode: 200,
+    details: {
+      beforeState: prev ? { value: prev.isSensitive ? '***MASKED***' : prev.valueEnc } : null,
+      afterState: { value: isSensitive ? '***MASKED***' : value },
+    },
+  });
   res.json({ updated: true, key });
 });
 

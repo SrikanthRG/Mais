@@ -1,6 +1,12 @@
 const crypto = require('node:crypto');
 const { db } = require('./db.js');
 
+const SERVER_STARTED_AT = Date.now();
+
+function getUptimeSeconds() {
+  return Math.floor((Date.now() - SERVER_STARTED_AT) / 1000);
+}
+
 const jwtSecret = process.env.JWT_SECRET;
 if (!jwtSecret) {
   throw new Error('JWT_SECRET must be set.');
@@ -12,12 +18,18 @@ const SENSITIVE_AUDIT_KEYS = new Set([
   'bankiban', 'nationalid', 'taxid', 'gatewayref', 'otp', 'code',
 ]);
 
+const SENSITIVE_AUDIT_SUBSTRINGS = [
+  'password', 'secret', 'token', 'hash', 'iban',
+  'nationalid', 'taxid', 'dob', 'birth', 'passport',
+];
+
 function redactObject(obj) {
   if (!obj || typeof obj !== 'object') return obj;
   if (Array.isArray(obj)) return obj.map(redactObject);
   const out = {};
   for (const [k, v] of Object.entries(obj)) {
-    if (SENSITIVE_AUDIT_KEYS.has(k.toLowerCase())) {
+    const kl = k.toLowerCase();
+    if (SENSITIVE_AUDIT_KEYS.has(kl) || SENSITIVE_AUDIT_SUBSTRINGS.some((s) => kl.includes(s))) {
       out[k] = '[REDACTED]';
     } else if (v && typeof v === 'object') {
       out[k] = redactObject(v);
@@ -432,9 +444,29 @@ function isCourseLecturerOrDelegate(userId, courseId, requiredPerm = null) {
   return false;
 }
 
+function revokePriorRequestSession(req) {
+  try {
+    const cookies = parseCookies(req);
+    const authHeader = req.get('authorization') || '';
+    const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+    const rawToken = bearerMatch ? bearerMatch[1] : cookies.mais_session;
+    if (!rawToken) return;
+    const claims = verifySignedToken(rawToken);
+    if (claims?.jti) {
+      db.prepare("UPDATE user_sessions SET revoked_at = ?, revoke_reason = 'SESSION_REPLACED' WHERE id = ? AND revoked_at IS NULL")
+        .run(new Date().toISOString(), claims.jti);
+    }
+  } catch {
+    // ignore malformed prior token during login replacement
+  }
+}
+
 module.exports = {
   fail,
   getClientIp,
+  getUptimeSeconds,
+  redactObject,
+  revokePriorRequestSession,
   writeAuditLog,
   auditEvent,
   getNumericSetting,

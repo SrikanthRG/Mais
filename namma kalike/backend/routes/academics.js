@@ -6,6 +6,7 @@ const { db, uploadsDir, formatTime, timetableHasConflict, timetableConflictDetai
 const { facultyNames, facultyCodes } = require('../seed.js');
 const { generateQrSvg, resolveSafePath, parseMultipartForm } = require('../crypto-utils.js');
 const { buildIcsCalendar } = require('../ics-utils.js');
+const { buildSyllabusPdf } = require('../pdf-utils.js');
 const {
   fail,
   auditEvent,
@@ -354,8 +355,29 @@ router.patch('/api/academics/courses/:courseId', authenticate, requireModuleActi
     UPDATE curriculum_courses SET name = ?, ects = ?, capacity = ?, archived = ?, prerequisite_course_id = ?
     WHERE course_id = ?
   `).run(name, ects, capacity, archived, prerequisiteCourseId, course.courseId);
-  auditEvent(req, { action: 'COURSE_UPDATED', resourceType: 'curriculum_courses', resourceId: course.courseId, statusCode: 200 });
+  auditEvent(req, {
+    action: 'COURSE_UPDATED',
+    resourceType: 'curriculum_courses',
+    resourceId: course.courseId,
+    statusCode: 200,
+    details: { beforeState: { archived: Boolean(course.archived), capacity: course.capacity }, afterState: { archived: Boolean(archived), capacity } },
+  });
   res.json({ updated: true });
+});
+
+router.patch('/api/academics/courses/:courseId/archive', authenticate, requireModuleActive('academics'), allowRoles('academic_office', 'admin'), (req, res) => {
+  const course = findCourse(req.params.courseId);
+  if (!course) return fail(res, 404, 'Course not found.');
+  const archived = req.body.archived !== undefined ? Boolean(req.body.archived) : !Boolean(course.archived);
+  db.prepare('UPDATE curriculum_courses SET archived = ? WHERE course_id = ?').run(archived ? 1 : 0, course.courseId);
+  auditEvent(req, {
+    action: archived ? 'COURSE_ARCHIVED' : 'COURSE_RESTORED',
+    resourceType: 'curriculum_courses',
+    resourceId: course.courseId,
+    statusCode: 200,
+    details: { beforeState: { archived: Boolean(course.archived) }, afterState: { archived } },
+  });
+  res.json({ courseId: course.courseId, archived });
 });
 
 router.post('/api/academics/semesters', authenticate, requireModuleActive('academics'), allowRoles('academic_office', 'admin'), (req, res) => {
@@ -405,6 +427,22 @@ router.patch('/api/academics/semesters/:id', authenticate, requireModuleActive('
 
   auditEvent(req, { action: 'SEMESTER_UPDATED', resourceType: 'semesters', resourceId: sem.code, statusCode: 200 });
   res.json({ updated: true });
+});
+
+router.patch('/api/academics/semesters/:id/registration-lock', authenticate, requireModuleActive('academics'), allowRoles('academic_office', 'admin'), (req, res) => {
+  const id = Number(req.params.id);
+  const sem = db.prepare('SELECT * FROM semesters WHERE id = ?').get(id);
+  if (!sem) return fail(res, 404, 'Semester not found.');
+  const locked = typeof req.body.locked === 'boolean' ? req.body.locked : !Boolean(sem.registration_locked);
+  db.prepare('UPDATE semesters SET registration_locked = ? WHERE id = ?').run(locked ? 1 : 0, id);
+  auditEvent(req, {
+    action: 'REGISTRATION_LOCK_TOGGLED',
+    resourceType: 'semesters',
+    resourceId: sem.code,
+    statusCode: 200,
+    details: { beforeState: { locked: Boolean(sem.registration_locked) }, afterState: { locked } },
+  });
+  res.json({ id, code: sem.code, registrationLocked: locked });
 });
 
 router.post('/api/academics/semesters/rollover', authenticate, requireModuleActive('academics'), allowRoles('academic_office', 'admin'), (req, res) => {
@@ -705,17 +743,48 @@ router.post('/api/academics/allocations', authenticate, requireModuleActive('aca
 });
 
 router.get('/api/academics/ao/students', authenticate, requireModuleActive('academics'), allowRoles('academic_office', 'admin'), (req, res) => {
-  res.json(db.prepare(`
+  const threshold = getNumericSetting('attendance_threshold', 75);
+  const rows = db.prepare(`
     SELECT a.id, a.name, a.degree_level AS degreeLevel, a.faculty_code AS facultyCode,
       a.faculty, a.program, a.enrollment_status AS enrollmentStatus,
       sp.current_semester AS currentSemester, sp.academic_standing AS academicStanding,
-      sp.advisor_id AS advisorId, adv.name AS advisorName, sp.cgpa, sp.earned_ects AS earnedEcts
+      sp.advisor_id AS advisorId, adv.name AS advisorName, sp.cgpa, sp.earned_ects AS earnedEcts,
+      (SELECT COUNT(*) FROM student_holds sh WHERE sh.student_id = a.id AND sh.status = 'ACTIVE') AS activeHoldsCount,
+      (SELECT COUNT(*) FROM attendance att WHERE att.student_id = a.id) AS totalAttendance,
+      (SELECT COALESCE(SUM(CASE WHEN att.status IN ('Present','Late','Excused') THEN 1 ELSE 0 END), 0) FROM attendance att WHERE att.student_id = a.id) AS presentAttendance
     FROM accounts a
     LEFT JOIN student_profiles sp ON sp.student_id = a.id
     LEFT JOIN accounts adv ON adv.id = sp.advisor_id
     WHERE a.role = 'student' AND a.active = 1
     ORDER BY a.id
-  `).all());
+  `).all();
+  res.json(rows.map(({ totalAttendance, presentAttendance, ...r }) => {
+    const attendanceRate = totalAttendance ? Math.round((presentAttendance / totalAttendance) * 100) : 100;
+    return { ...r, attendanceRate, isDefaulter: attendanceRate < threshold };
+  }));
+});
+
+router.get('/api/academics/lecturer/mentees', authenticate, requireModuleActive('academics'), allowRoles('lecturer', 'academic_office', 'admin'), (req, res) => {
+  const threshold = getNumericSetting('attendance_threshold', 75);
+  const where = req.account.role === 'lecturer' ? 'WHERE sp.advisor_id = ? AND a.active = 1' : "WHERE a.role = 'student' AND a.active = 1";
+  const params = req.account.role === 'lecturer' ? [req.account.id] : [];
+  const rows = db.prepare(`
+    SELECT a.id AS studentId, a.name, a.degree_level AS degreeLevel, a.faculty_code AS facultyCode,
+      a.program, sp.current_semester AS currentSemester, sp.academic_standing AS academicStanding,
+      sp.cgpa, sp.earned_ects AS earnedEcts,
+      (SELECT COUNT(*) FROM student_holds sh WHERE sh.student_id = a.id AND sh.status = 'ACTIVE') AS activeHoldsCount,
+      (SELECT COUNT(*) FROM student_requests sr WHERE sr.student_id = a.id AND sr.status = 'PENDING') AS pendingRequestsCount,
+      (SELECT COUNT(*) FROM attendance att WHERE att.student_id = a.id) AS totalAttendance,
+      (SELECT COALESCE(SUM(CASE WHEN att.status IN ('Present','Late','Excused') THEN 1 ELSE 0 END), 0) FROM attendance att WHERE att.student_id = a.id) AS presentAttendance
+    FROM accounts a
+    JOIN student_profiles sp ON sp.student_id = a.id
+    ${where}
+    ORDER BY a.id
+  `).all(...params);
+  res.json(rows.map(({ totalAttendance, presentAttendance, ...r }) => {
+    const attendanceRate = totalAttendance ? Math.round((presentAttendance / totalAttendance) * 100) : 100;
+    return { ...r, attendanceRate, isDefaulter: attendanceRate < threshold };
+  }));
 });
 
 router.patch('/api/academics/ao/students/:id', authenticate, requireModuleActive('academics'), allowRoles('academic_office', 'admin'), (req, res) => {
@@ -976,6 +1045,13 @@ router.delete('/api/academics/student/waitlist/:courseId', authenticate, require
   res.json({ cancelled: true });
 });
 
+router.post('/api/academics/ao/waitlist/:courseId/promote', authenticate, requireModuleActive('academics'), allowRoles('academic_office', 'admin'), (req, res) => {
+  const promotedStudentId = promoteNextStudent(req.params.courseId);
+  if (!promotedStudentId) return fail(res, 409, 'No eligible waitlisted student could be promoted.');
+  auditEvent(req, { action: 'WAITLIST_PROMOTED', resourceType: 'waitlist_entries', resourceId: req.params.courseId, statusCode: 200, details: { promotedStudentId } });
+  res.json({ promoted: true, promotedStudentId });
+});
+
 // =========================================================================
 // SPATIAL SCHEDULER (50 ROOMS), TIMETABLE GRIDS & HIERARCHICAL CALENDAR
 // =========================================================================
@@ -1176,6 +1252,7 @@ router.post('/api/academics/scheduler/book', authenticate, requireModuleActive('
   const endTime = requiredText(req.body.endTime, 'End time', 10);
   const roomCode = requiredText(req.body.roomCode, 'Room', 40);
   const slotType = requiredText(req.body.slotType || 'LECTURE', 'Slot type', 20).toUpperCase();
+  const recurringWeeks = Math.max(1, Math.min(16, Number(req.body.recurringWeeks || 1) || 1));
   if (!validDate(date) || !validTime(startTime) || !validTime(endTime) || endTime <= startTime) {
     return fail(res, 400, 'Provide valid date and time range.');
   }
@@ -1199,23 +1276,42 @@ router.post('/api/academics/scheduler/book', authenticate, requireModuleActive('
     });
   }
 
-  const lecturerId = findCourseLecturer(courseId)?.lecturerId || (req.account.role === 'lecturer' ? req.account.id : null);
-  const conflict = timetableConflictDetail({
-    date, startTime, endTime, room: room.code, lecturerId,
-    degreeLevel: course.degreeLevel, facultyCode: course.facultyCode, semester: course.semester,
-  });
-  if (conflict) {
-    const suggestions = findFreeOptions({ date, startTime, endTime, courseId }).slice(0, 5);
-    return fail(res, 409, conflict.message, 'SCHEDULE_CONFLICT', { tier: conflict.tier, suggestions });
+  const datesToBook = [];
+  const startDt = new Date(`${date}T00:00:00Z`);
+  for (let w = 0; w < recurringWeeks; w += 1) {
+    const d = new Date(startDt);
+    d.setUTCDate(startDt.getUTCDate() + w * 7);
+    datesToBook.push(d.toISOString().slice(0, 10));
   }
 
-  const result = db.prepare(`
-    INSERT INTO timetable_entries
-      (degree_level, faculty_code, semester, course_id, entry_date, start_time, end_time, room, room_id, slot_type, lecturer_id)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(course.degreeLevel, course.facultyCode, course.semester, course.courseId, date, startTime, endTime, room.code, room.id, slotType, lecturerId);
-  auditEvent(req, { action: 'TIMETABLE_SLOT_BOOKED', resourceType: 'timetable_entries', resourceId: String(result.lastInsertRowid), statusCode: 201 });
-  res.status(201).json({ id: Number(result.lastInsertRowid) });
+  const lecturerId = findCourseLecturer(courseId)?.lecturerId || (req.account.role === 'lecturer' ? req.account.id : null);
+  for (const occDate of datesToBook) {
+    const conflict = timetableConflictDetail({
+      date: occDate, startTime, endTime, room: room.code, lecturerId,
+      degreeLevel: course.degreeLevel, facultyCode: course.facultyCode, semester: course.semester,
+    });
+    if (conflict) {
+      const suggestions = findFreeOptions({ date: occDate, startTime, endTime, courseId }).slice(0, 5);
+      return fail(res, 409, `On ${occDate}: ${conflict.message}`, 'SCHEDULE_CONFLICT', { tier: conflict.tier, date: occDate, suggestions });
+    }
+  }
+
+  const insertedIds = db.transaction(() => {
+    const ins = db.prepare(`
+      INSERT INTO timetable_entries
+        (degree_level, faculty_code, semester, course_id, entry_date, start_time, end_time, room, room_id, slot_type, lecturer_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const ids = [];
+    for (const occDate of datesToBook) {
+      const r = ins.run(course.degreeLevel, course.facultyCode, course.semester, course.courseId, occDate, startTime, endTime, room.code, room.id, slotType, lecturerId);
+      ids.push(Number(r.lastInsertRowid));
+    }
+    return ids;
+  })();
+
+  auditEvent(req, { action: 'TIMETABLE_SLOT_BOOKED', resourceType: 'timetable_entries', resourceId: String(insertedIds[0]), statusCode: 201, details: { recurringWeeks, dates: datesToBook, roomCode } });
+  res.status(201).json({ id: insertedIds[0], ids: insertedIds, bookedCount: insertedIds.length });
 });
 
 router.delete('/api/academics/scheduler/slots/:id', authenticate, requireModuleActive('academics'), allowRoles('lecturer', 'academic_office', 'admin'), (req, res) => {
@@ -1242,7 +1338,41 @@ router.get('/api/academics/calendar', authenticate, requireModuleActive('academi
     FROM exam_schedules es JOIN curriculum_courses c ON c.course_id = es.course_id
     ORDER BY es.exam_date, es.start_time
   `).all();
-  res.json({ events, examSchedules });
+  let timetableSlots = [];
+  if (req.account.role === 'student') {
+    timetableSlots = db.prepare(`
+      SELECT t.id, t.course_id AS courseId, c.code AS courseCode, c.name AS courseName,
+        t.entry_date AS date, t.start_time AS startTime, t.end_time AS endTime, t.room,
+        COALESCE(t.slot_type, 'LECTURE') AS slotType
+      FROM timetable_entries t
+      JOIN curriculum_courses c ON c.course_id = t.course_id
+      JOIN registrations r ON r.course_id = t.course_id AND r.student_id = ? AND r.status != 'Dropped'
+      WHERE t.entry_date IS NOT NULL
+      ORDER BY t.entry_date, t.start_time
+    `).all(req.account.id);
+  } else if (req.account.role === 'lecturer') {
+    timetableSlots = db.prepare(`
+      SELECT t.id, t.course_id AS courseId, c.code AS courseCode, c.name AS courseName,
+        t.entry_date AS date, t.start_time AS startTime, t.end_time AS endTime, t.room,
+        COALESCE(t.slot_type, 'LECTURE') AS slotType
+      FROM timetable_entries t
+      LEFT JOIN curriculum_courses c ON c.course_id = t.course_id
+      WHERE t.lecturer_id = ? AND t.entry_date IS NOT NULL
+      ORDER BY t.entry_date, t.start_time
+    `).all(req.account.id);
+  } else if (['academic_office', 'admin'].includes(req.account.role)) {
+    timetableSlots = db.prepare(`
+      SELECT t.id, t.course_id AS courseId, c.code AS courseCode, c.name AS courseName,
+        t.entry_date AS date, t.start_time AS startTime, t.end_time AS endTime, t.room,
+        COALESCE(t.slot_type, 'LECTURE') AS slotType
+      FROM timetable_entries t
+      LEFT JOIN curriculum_courses c ON c.course_id = t.course_id
+      WHERE t.entry_date IS NOT NULL
+      ORDER BY t.entry_date, t.start_time
+      LIMIT 300
+    `).all();
+  }
+  res.json({ events, examSchedules, timetableSlots });
 });
 
 router.post('/api/academics/calendar', authenticate, requireModuleActive('academics'), allowRoles('academic_office', 'admin'), (req, res) => {
@@ -1259,6 +1389,12 @@ router.post('/api/academics/calendar', authenticate, requireModuleActive('academ
     VALUES (?, ?, ?, ?, ?, ?, ?)
   `).run(title, eventType, termType, startDate, endDate, description, req.account.id);
   res.status(201).json({ id: Number(r.lastInsertRowid) });
+});
+
+router.delete('/api/academics/calendar/:id', authenticate, requireModuleActive('academics'), allowRoles('academic_office', 'admin'), (req, res) => {
+  const result = db.prepare('DELETE FROM academic_calendar_events WHERE id = ?').run(Number(req.params.id));
+  if (result.changes === 0) return fail(res, 404, 'Calendar event not found.');
+  res.json({ deleted: true });
 });
 
 router.get('/api/academics/calendar.ics', authenticate, requireModuleActive('academics'), (req, res) => {
@@ -1339,9 +1475,24 @@ router.get('/api/academics/courses/:courseId/space', authenticate, requireModule
   });
 
   const lecturer = findCourseLecturer(course.courseId);
+  const prerequisite = course.prerequisiteCourseId ? findCourse(course.prerequisiteCourseId) : null;
+  const corequisites = db.prepare(`
+    SELECT c.course_id AS courseId, c.code, c.name
+    FROM course_corequisites cc JOIN curriculum_courses c ON c.course_id = cc.corequisite_course_id
+    WHERE cc.course_id = ?
+  `).all(course.courseId);
   const completedCount = materials.filter((m) => completions.has(m.id)).length;
   res.json({
-    course: { ...course, lecturerId: lecturer?.lecturerId, lecturerName: lecturer?.lecturerName, hasSyllabus: Boolean(course.syllabusPath) },
+    course: {
+      ...course,
+      lecturerId: lecturer?.lecturerId,
+      lecturerName: lecturer?.lecturerName,
+      hasSyllabus: true,
+      hasCustomSyllabus: Boolean(course.syllabusPath),
+      prerequisiteCode: prerequisite?.code || null,
+      prerequisiteName: prerequisite?.name || null,
+      corequisites,
+    },
     materials: materials.map((m) => ({ ...m, completed: completions.has(m.id) })),
     progress: materials.length ? Math.round((completedCount / materials.length) * 100) : 0,
     assignments,
@@ -1522,16 +1673,42 @@ router.post('/api/academics/courses/:courseId/syllabus', authenticate, requireMo
   res.json({ uploaded: true, fileName: path.basename(fileName) });
 });
 
-router.get('/api/academics/courses/:courseId/syllabus', authenticate, requireModuleActive('academics'), (req, res) => {
+function serveCourseSyllabus(req, res) {
   const course = findCourse(req.params.courseId);
-  if (!course || !course.syllabusPath) return fail(res, 404, 'No syllabus uploaded for this course.');
-  const safe = resolveSafePath(uploadsDir, course.syllabusPath);
-  if (!fs.existsSync(safe.fullPath)) return fail(res, 404, 'Syllabus file missing on disk.');
+  if (!course) return fail(res, 404, 'Course not found.');
+  if (course.syllabusPath) {
+    const safe = resolveSafePath(uploadsDir, course.syllabusPath);
+    if (fs.existsSync(safe.fullPath)) {
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="${course.syllabusFilename || `${course.code}-syllabus.pdf`}"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      return res.sendFile(safe.fullPath);
+    }
+  }
+  const settingsRows = db.prepare('SELECT key, value FROM portal_settings').all();
+  const settingsMap = Object.fromEntries(settingsRows.map((s) => [s.key, s.value]));
+  const lec = findCourseLecturer(course.courseId);
+  const prereq = course.prerequisiteCourseId ? findCourse(course.prerequisiteCourseId) : null;
+  const mats = db.prepare(`
+    SELECT week_number AS weekNumber, material_type AS materialType, title, description
+    FROM learning_materials WHERE course_id = ? AND is_visible = 1
+    ORDER BY week_number, id LIMIT 20
+  `).all(course.courseId);
+  const pdfBuf = buildSyllabusPdf({
+    universityName: settingsMap.university_name || 'Namma Kalike',
+    academicYear: settingsMap.academic_year || '2026-27',
+    course: { ...course, prerequisiteCode: prereq?.code, prerequisiteName: prereq?.name },
+    lecturerName: lec?.lecturerName || '',
+    materials: mats,
+  });
   res.setHeader('Content-Type', 'application/pdf');
-  res.setHeader('Content-Disposition', `attachment; filename="${course.syllabusFilename || `${course.code}-syllabus.pdf`}"`);
+  res.setHeader('Content-Disposition', `attachment; filename="${course.code}-syllabus.pdf"`);
   res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.sendFile(safe.fullPath);
-});
+  res.send(pdfBuf);
+}
+
+router.get('/api/academics/courses/:courseId/syllabus', authenticate, requireModuleActive('academics'), serveCourseSyllabus);
+router.get('/api/academics/syllabi/:courseId', authenticate, requireModuleActive('academics'), serveCourseSyllabus);
 
 // =========================================================================
 // ATTENDANCE, 24H LOCK, AO UNLOCK, DEFAULTERS (<75%) & 120s ROTATING QR

@@ -671,7 +671,7 @@ export function CourseSpacePage({ user }) {
       <PageHeading
         eyebrow={`LMS COURSE SPACE · ${course.code}`}
         title={course.name}
-        description={`Semester ${course.semester} · ${course.ects || 4} ECTS · Lecturer: ${course.lecturerName || 'TBA'}`}
+        description={`Semester ${course.semester} · ${course.ects || 4} ECTS · Lecturer: ${course.lecturerName || 'TBA'}${course.prerequisiteCode ? ` · Prereq: ${course.prerequisiteCode}` : ''}${course.corequisites?.length ? ` · Coreq: ${course.corequisites.map((cr) => cr.code).join(', ')}` : ''}`}
         actions={course.hasSyllabus ? (
           <button type="button" className="button button-primary button-sm" onClick={() => downloadFile(`/academics/courses/${course.courseId}/syllabus`, `${course.code}-syllabus.pdf`)}>
             Download Syllabus PDF ↓
@@ -1126,6 +1126,7 @@ export function TimetablePage({ user }) {
   const [bookStart, setBookStart] = useState('14:00');
   const [bookEnd, setBookEnd] = useState('15:30');
   const [bookRoom, setBookRoom] = useState('');
+  const [bookWeeks, setBookWeeks] = useState('1');
   const [courses, setCourses] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -1176,11 +1177,11 @@ export function TimetablePage({ user }) {
     e.preventDefault();
     setError(''); setSuccess('');
     try {
-      await request('/academics/scheduler/book', {
+      const res = await request('/academics/scheduler/book', {
         method: 'POST',
-        body: JSON.stringify({ courseId: bookCourse, date: occDate, startTime: bookStart, endTime: bookEnd, roomCode: bookRoom }),
+        body: JSON.stringify({ courseId: bookCourse, date: occDate, startTime: bookStart, endTime: bookEnd, roomCode: bookRoom, recurringWeeks: Number(bookWeeks || 1) }),
       });
-      setSuccess(`Booked ${bookRoom} on ${occDate} (${bookStart}–${bookEnd}).`);
+      setSuccess(`Booked ${bookRoom} starting ${occDate} (${bookStart}–${bookEnd}) for ${res.bookedCount || 1} week(s).`);
       await Promise.all([loadOccupancy(), loadSchedule()]);
     } catch (err) {
       if (err.data?.suggestions?.length) {
@@ -1336,6 +1337,15 @@ export function TimetablePage({ user }) {
                   {occupancy.rooms.map((r) => <option key={r.code} value={r.code}>{r.code} · {r.roomType} ({r.capacity} seats)</option>)}
                 </select>
               </div>
+              <div className="field">
+                <label>Repeat Weekly</label>
+                <select value={bookWeeks} onChange={(e) => setBookWeeks(e.target.value)}>
+                  <option value="1">Single session (1 week)</option>
+                  <option value="4">Weekly × 4 weeks</option>
+                  <option value="8">Weekly × 8 weeks</option>
+                  <option value="12">Weekly × 12 weeks</option>
+                </select>
+              </div>
             </div>
             <div className="form-actions">
               <button type="button" className="button button-secondary" onClick={findBestRooms}>Recommend Best Free Rooms</button>
@@ -1378,10 +1388,12 @@ export function TimetablePage({ user }) {
 }
 
 export function SchoolCalendarPage({ user }) {
-  const [cal, setCal] = useState({ events: [], examSchedules: [] });
+  const [cal, setCal] = useState({ events: [], examSchedules: [], timetableSlots: [] });
   const [timetable, setTimetable] = useState([]);
+  const [calView, setCalView] = useState('month');
   const [termFilter, setTermFilter] = useState('ALL');
   const [monthFilter, setMonthFilter] = useState('ALL');
+  const [activeMonth, setActiveMonth] = useState(() => new Date().toISOString().slice(0, 7));
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
@@ -1398,8 +1410,16 @@ export function SchoolCalendarPage({ user }) {
         request('/academics/calendar'),
         user.role !== 'id_admin' ? request('/timetable').catch(() => []) : Promise.resolve([]),
       ]);
-      setCal(c);
+      setCal({ events: c.events || [], examSchedules: c.examSchedules || [], timetableSlots: c.timetableSlots || [] });
       setTimetable(tt);
+      const allDated = [
+        ...(c.events || []).map((e) => e.startDate),
+        ...(c.timetableSlots || []).map((s) => s.date),
+      ].filter(Boolean).sort();
+      if (allDated[0] && !cal.events?.length) {
+        const curYm = new Date().toISOString().slice(0, 7);
+        if (!allDated.some((d) => d.startsWith(curYm))) setActiveMonth(allDated[0].slice(0, 7));
+      }
     } catch (e) { setError(e.message); } finally { setLoading(false); }
   }
   useEffect(() => { reload(); }, []);
@@ -1418,11 +1438,31 @@ export function SchoolCalendarPage({ user }) {
     } catch (err) { setError(err.message); }
   }
 
+  async function deleteEvent(id) {
+    setError(''); setSuccess('');
+    try {
+      await request(`/academics/calendar/${id}`, { method: 'DELETE' });
+      setSuccess('Calendar event removed.');
+      await reload();
+    } catch (err) { setError(err.message); }
+  }
+
+  function shiftMonth(delta) {
+    const [y, m] = activeMonth.split('-').map(Number);
+    const d = new Date(Date.UTC(y, m - 1 + delta, 1));
+    setActiveMonth(d.toISOString().slice(0, 7));
+  }
+
   const filteredEvents = cal.events
     .filter((ev) => termFilter === 'ALL' || ev.termType === termFilter)
     .filter((ev) => monthFilter === 'ALL' || ev.startDate.slice(0, 7) === monthFilter);
 
-  const months = [...new Set(cal.events.map((e) => e.startDate.slice(0, 7)))].sort();
+  const months = [...new Set([
+    ...cal.events.map((e) => e.startDate.slice(0, 7)),
+    ...(cal.examSchedules || []).map((e) => (e.examDate || '').slice(0, 7)),
+    ...timetable.map((t) => (t.date || '').slice(0, 7)),
+    activeMonth,
+  ].filter(Boolean))].sort();
 
   const datedEntries = timetable.filter((entry) => entry.date);
   const days = Object.entries(datedEntries.reduce((grouped, entry) => {
@@ -1430,76 +1470,178 @@ export function SchoolCalendarPage({ user }) {
     return grouped;
   }, {})).sort(([first], [second]) => first.localeCompare(second));
 
+  // Build 7-column Mon..Sun cells for activeMonth
+  const [ay, am] = activeMonth.split('-').map(Number);
+  const firstOfMonth = new Date(Date.UTC(ay, am - 1, 1));
+  const lastOfMonth = new Date(Date.UTC(ay, am, 0));
+  const startDow = (firstOfMonth.getUTCDay() + 6) % 7; // Mon=0..Sun=6
+  const monthCells = [];
+  for (let i = -startDow; i < lastOfMonth.getUTCDate() + ((7 - ((startDow + lastOfMonth.getUTCDate()) % 7)) % 7); i += 1) {
+    const d = new Date(Date.UTC(ay, am - 1, 1 + i));
+    const iso = d.toISOString().slice(0, 10);
+    const inMonth = iso.slice(0, 7) === activeMonth;
+    const dayClasses = (cal.timetableSlots?.length ? cal.timetableSlots : datedEntries).filter((s) => s.date === iso);
+    const dayExams = (cal.examSchedules || []).filter((e) => e.examDate === iso);
+    const dayEvents = cal.events.filter((ev) => ev.startDate <= iso && iso <= (ev.endDate || ev.startDate));
+    monthCells.push({ iso, dayNum: d.getUTCDate(), inMonth, dayClasses, dayExams, dayEvents });
+  }
+
   return (
     <div className="page-stack">
       <PageHeading
         eyebrow="HIERARCHICAL ACADEMIC CALENDAR"
         title="School Calendar (Semester > Month > Week)"
-        description="Highlights Winter Term (WT Jan/Feb) & Summer Term (ST May/Jun) exam sessions with RFC 5545 .ics export."
+        description="Highlights Winter Term (WT Jan/Feb) & Summer Term (ST May/Jun) exam sessions, interactive Month Grid, and RFC 5545 .ics export."
         actions={<button type="button" className="button button-primary button-sm" onClick={() => downloadFile('/academics/calendar.ics', 'school-calendar.ics')}>Export .ics (Europe/Bratislava) ↓</button>}
+      />
+      <TabBar
+        active={calView}
+        onChange={setCalView}
+        tabs={[
+          { id: 'month', label: 'Interactive Month Grid' },
+          { id: 'overview', label: 'Semester Overview Cards' },
+          { id: 'agenda', label: 'Events & Weekly Agenda' },
+        ]}
       />
       {error && <Notice message={error} />}
       {success && <Notice success message={success} />}
 
-      <section className="panel">
-        <div className="form-grid">
-          <div className="field">
-            <label>Semester / Term Drilldown</label>
-            <select value={termFilter} onChange={(e) => setTermFilter(e.target.value)}>
-              <option value="ALL">All Terms</option>
-              <option value="WT">Winter Term (WT — Exams Jan/Feb)</option>
-              <option value="ST">Summer Term (ST — Exams May/Jun)</option>
-            </select>
+      {calView === 'overview' && (
+        <section className="panel">
+          <div className="panel-heading"><div><span className="eyebrow">SEMESTER DRILLDOWN</span><h2>Click any month to inspect daily schedule</h2></div></div>
+          <div className="cal-overview-grid">
+            {months.map((ym) => {
+              const mm = ym.slice(5, 7);
+              const isWtExam = ['01', '02'].includes(mm);
+              const isStExam = ['05', '06'].includes(mm);
+              const evCount = cal.events.filter((e) => e.startDate.startsWith(ym)).length;
+              const exCount = (cal.examSchedules || []).filter((e) => (e.examDate || '').startsWith(ym)).length;
+              const clsCount = (cal.timetableSlots?.length ? cal.timetableSlots : datedEntries).filter((t) => (t.date || '').startsWith(ym)).length;
+              return (
+                <button type="button" key={ym} className={`cal-month-card${isWtExam || isStExam ? ' exam' : ''}`} onClick={() => { setActiveMonth(ym); setCalView('month'); }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <strong>{new Date(`${ym}-01T00:00:00Z`).toLocaleDateString(undefined, { month: 'long', year: 'numeric', timeZone: 'UTC' })}</strong>
+                    {(isWtExam || isStExam) && <span className="status-badge unpaid">{isWtExam ? 'WT Exams' : 'ST Exams'}</span>}
+                  </div>
+                  <div className="cal-month-counts">
+                    <span>{clsCount} classes</span> · <span>{exCount} exams</span> · <span>{evCount} events</span>
+                  </div>
+                </button>
+              );
+            })}
           </div>
-          <div className="field">
-            <label>Month Drilldown</label>
-            <select value={monthFilter} onChange={(e) => setMonthFilter(e.target.value)}>
-              <option value="ALL">All Months</option>
-              {months.map((m) => <option key={m} value={m}>{m}</option>)}
-            </select>
-          </div>
-        </div>
-      </section>
-
-      {['academic_office', 'admin'].includes(user.role) && (
-        <form className="panel create-panel" onSubmit={addEvent}>
-          <div className="panel-heading"><div><span className="eyebrow">ADD MILESTONE</span><h2>New Academic Calendar Event</h2></div></div>
-          <div className="form-grid">
-            <div className="field"><label>Title</label><input value={evTitle} onChange={(e) => setEvTitle(e.target.value)} required /></div>
-            <div className="field"><label>Type</label><select value={evType} onChange={(e) => setEvType(e.target.value)}><option value="ACADEMIC">ACADEMIC</option><option value="EXAM_SESSION">EXAM_SESSION</option><option value="DEADLINE">DEADLINE</option><option value="HOLIDAY">HOLIDAY</option></select></div>
-            <div className="field"><label>Term</label><select value={evTerm} onChange={(e) => setEvTerm(e.target.value)}><option value="WT">Winter Term (WT)</option><option value="ST">Summer Term (ST)</option></select></div>
-            <div className="field"><label>Start Date</label><input type="date" value={evStart} onChange={(e) => setEvStart(e.target.value)} required /></div>
-            <div className="field"><label>End Date</label><input type="date" value={evEnd} onChange={(e) => setEvEnd(e.target.value)} required /></div>
-          </div>
-          <button className="button button-primary button-sm" type="submit">Add Calendar Event</button>
-        </form>
+        </section>
       )}
 
-      <section className="panel data-panel">
-        <div className="panel-heading"><div><span className="eyebrow">TERM MILESTONES &amp; EXAM WINDOWS</span><h2>Institutional Events</h2></div><span className="record-count">{filteredEvents.length} events</span></div>
-        {loading ? <Loading /> : <DataTable columns={[
-          { key: 'termType', label: 'TERM' }, { key: 'eventType', label: 'TYPE' },
-          { key: 'title', label: 'EVENT' }, { key: 'startDate', label: 'START' },
-          { key: 'endDate', label: 'END' }, { key: 'description', label: 'DETAILS' },
-        ]} rows={filteredEvents} />}
-      </section>
+      {calView === 'month' && (
+        <section className="panel">
+          <div className="panel-heading">
+            <div>
+              <span className="eyebrow">MONTH CALENDAR VIEW</span>
+              <h2>{new Date(`${activeMonth}-01T00:00:00Z`).toLocaleDateString(undefined, { month: 'long', year: 'numeric', timeZone: 'UTC' })}</h2>
+            </div>
+            <div className="form-actions">
+              <button type="button" className="button button-secondary button-sm" onClick={() => shiftMonth(-1)}>← Prev</button>
+              <select className="table-select" value={activeMonth} onChange={(e) => setActiveMonth(e.target.value)}>
+                {months.map((m) => <option key={m} value={m}>{m}</option>)}
+              </select>
+              <button type="button" className="button button-secondary button-sm" onClick={() => shiftMonth(1)}>Next →</button>
+            </div>
+          </div>
+          {loading ? <Loading /> : (
+            <div className="cal-grid-wrap">
+              <div className="cal-grid">
+                {['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((d) => <div key={d} className="cal-dow">{d}</div>)}
+                {monthCells.map((cell) => (
+                  <div key={cell.iso} className={cell.inMonth ? 'cal-cell' : 'cal-cell outside'}>
+                    <span className="cal-cell-num">{cell.dayNum}</span>
+                    {cell.dayEvents.map((ev) => (
+                      <div key={`ev-${ev.id}`} className={`cal-pill ${ev.eventType === 'HOLIDAY' ? 'holiday' : ev.eventType === 'EXAM_SESSION' ? 'exam' : 'academic'}`} title={ev.title}>
+                        {ev.title}
+                      </div>
+                    ))}
+                    {cell.dayExams.map((ex) => (
+                      <div key={`ex-${ex.id}`} className="cal-pill exam" title={`${ex.courseCode} Exam (${ex.startTime}–${ex.endTime})`}>
+                        {ex.startTime} EXAM {ex.courseCode}
+                      </div>
+                    ))}
+                    {cell.dayClasses.slice(0, 3).map((cls) => (
+                      <div key={`cl-${cls.id}`} className="cal-pill class" title={`${cls.courseCode || cls.course} ${cls.startTime}–${cls.endTime} (${cls.room || 'TBA'})`}>
+                        {cls.startTime} {cls.courseCode || cls.course}
+                      </div>
+                    ))}
+                    {cell.dayClasses.length > 3 && <small className="muted">+{cell.dayClasses.length - 3} more</small>}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </section>
+      )}
 
-      <section className="panel">
-        <div className="panel-heading"><div><span className="eyebrow">WEEKLY SESSION AGENDA</span><h2>Upcoming Scheduled Classes</h2></div><span className="record-count">{datedEntries.length} sessions</span></div>
-        {days.length ? <div className="calendar-agenda">
-          {days.slice(0, 14).map(([date, entries]) => (
-            <section className="calendar-day" key={date}>
-              <time dateTime={date}>{new Date(`${date}T00:00:00`).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })}</time>
-              <div>{entries.map((entry) => (
-                <article className="calendar-event" key={entry.id}>
-                  <span className="calendar-event-time">{entry.startTime} – {entry.endTime}</span>
-                  <span><strong>{entry.course}</strong><small>{entry.courseCode} · {entry.room || 'Room TBA'} · {entry.lecturerName || 'Lecturer TBA'}</small></span>
-                </article>
-              ))}</div>
-            </section>
-          ))}
-        </div> : <EmptyState text="No dated classes are scheduled yet." />}
-      </section>
+      {calView === 'agenda' && <>
+        <section className="panel">
+          <div className="form-grid">
+            <div className="field">
+              <label>Semester / Term Drilldown</label>
+              <select value={termFilter} onChange={(e) => setTermFilter(e.target.value)}>
+                <option value="ALL">All Terms</option>
+                <option value="WT">Winter Term (WT — Exams Jan/Feb)</option>
+                <option value="ST">Summer Term (ST — Exams May/Jun)</option>
+              </select>
+            </div>
+            <div className="field">
+              <label>Month Drilldown</label>
+              <select value={monthFilter} onChange={(e) => setMonthFilter(e.target.value)}>
+                <option value="ALL">All Months</option>
+                {months.map((m) => <option key={m} value={m}>{m}</option>)}
+              </select>
+            </div>
+          </div>
+        </section>
+
+        {['academic_office', 'admin'].includes(user.role) && (
+          <form className="panel create-panel" onSubmit={addEvent}>
+            <div className="panel-heading"><div><span className="eyebrow">ADD MILESTONE</span><h2>New Academic Calendar Event</h2></div></div>
+            <div className="form-grid">
+              <div className="field"><label>Title</label><input value={evTitle} onChange={(e) => setEvTitle(e.target.value)} required /></div>
+              <div className="field"><label>Type</label><select value={evType} onChange={(e) => setEvType(e.target.value)}><option value="ACADEMIC">ACADEMIC</option><option value="EXAM_SESSION">EXAM_SESSION</option><option value="DEADLINE">DEADLINE</option><option value="HOLIDAY">HOLIDAY</option></select></div>
+              <div className="field"><label>Term</label><select value={evTerm} onChange={(e) => setEvTerm(e.target.value)}><option value="WT">Winter Term (WT)</option><option value="ST">Summer Term (ST)</option></select></div>
+              <div className="field"><label>Start Date</label><input type="date" value={evStart} onChange={(e) => setEvStart(e.target.value)} required /></div>
+              <div className="field"><label>End Date</label><input type="date" value={evEnd} onChange={(e) => setEvEnd(e.target.value)} required /></div>
+            </div>
+            <button className="button button-primary button-sm" type="submit">Add Calendar Event</button>
+          </form>
+        )}
+
+        <section className="panel data-panel">
+          <div className="panel-heading"><div><span className="eyebrow">TERM MILESTONES &amp; EXAM WINDOWS</span><h2>Institutional Events</h2></div><span className="record-count">{filteredEvents.length} events</span></div>
+          {loading ? <Loading /> : <DataTable columns={[
+            { key: 'termType', label: 'TERM' }, { key: 'eventType', label: 'TYPE' },
+            { key: 'title', label: 'EVENT' }, { key: 'startDate', label: 'START' },
+            { key: 'endDate', label: 'END' }, { key: 'description', label: 'DETAILS' },
+          ]} rows={filteredEvents} actions={['academic_office', 'admin'].includes(user.role) ? (ev) => (
+            <button type="button" className="button button-danger button-sm" onClick={() => deleteEvent(ev.id)}>Delete</button>
+          ) : null} />}
+        </section>
+
+        <section className="panel">
+          <div className="panel-heading"><div><span className="eyebrow">WEEKLY SESSION AGENDA</span><h2>Upcoming Scheduled Classes</h2></div><span className="record-count">{datedEntries.length} sessions</span></div>
+          {days.length ? <div className="calendar-agenda">
+            {days.slice(0, 14).map(([date, entries]) => (
+              <section className="calendar-day" key={date}>
+                <time dateTime={date}>{new Date(`${date}T00:00:00`).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })}</time>
+                <div>{entries.map((entry) => (
+                  <article className="calendar-event" key={entry.id}>
+                    <span className="calendar-event-time">{entry.startTime} – {entry.endTime}</span>
+                    <span><strong>{entry.course}</strong><small>{entry.courseCode} · {entry.room || 'Room TBA'} · {entry.lecturerName || 'Lecturer TBA'}</small></span>
+                  </article>
+                ))}</div>
+              </section>
+            ))}
+          </div> : <EmptyState text="No dated classes are scheduled yet." />}
+        </section>
+      </>}
     </div>
   );
 }
@@ -1946,7 +2088,7 @@ export function AoStructurePage() {
                 { key: 'ects', label: 'ECTS' }, { key: 'capacity', label: 'CAP' }, { key: 'prerequisiteCourseId', label: 'PREREQUISITE' },
               ]}
               rows={courses}
-              actions={(c) => <button type="button" className="button button-danger button-sm" onClick={async () => { await request(`/academics/courses/${c.courseId}`, { method: 'PATCH', body: JSON.stringify({ archived: true }) }); await reload(); }}>Archive</button>}
+              actions={(c) => <button type="button" className="button button-danger button-sm" onClick={async () => { await request(`/academics/courses/${c.courseId}/archive`, { method: 'PATCH', body: JSON.stringify({ archived: true }) }); setSuccess(`Archived ${c.code}.`); await reload(); }}>Archive</button>}
             />
           </section>
         </>

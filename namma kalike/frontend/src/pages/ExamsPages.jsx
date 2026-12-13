@@ -317,6 +317,7 @@ export function AoExamsPage() {
   const [exStart, setExStart] = useState('09:00');
   const [exEnd, setExEnd] = useState('11:00');
   const [exRoom, setExRoom] = useState('');
+  const [freeRooms, setFreeRooms] = useState([]);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
 
@@ -366,6 +367,15 @@ export function AoExamsPage() {
     } catch (e) { setError(e.message); }
   }
 
+  async function findFreeHalls() {
+    setError('');
+    try {
+      const res = await request(`/exams/free-rooms?date=${exDate}&startTime=${exStart}&endTime=${exEnd}`);
+      setFreeRooms(res.rooms || []);
+      if (res.rooms?.[0]) setExRoom(res.rooms[0].code);
+    } catch (err) { setError(err.message); }
+  }
+
   async function scheduleExam(e) {
     e.preventDefault();
     setError(''); setSuccess('');
@@ -374,7 +384,20 @@ export function AoExamsPage() {
         method: 'POST',
         body: JSON.stringify({ courseId, termType: exTerm, examDate: exDate, startTime: exStart, endTime: exEnd, roomCode: exRoom }),
       });
+      setFreeRooms([]);
       setSuccess('Exam schedule created.');
+      await reload();
+    } catch (err) {
+      if (err.data?.suggestions?.length) setFreeRooms(err.data.suggestions);
+      setError(err.message);
+    }
+  }
+
+  async function deleteExamSchedule(id) {
+    setError(''); setSuccess('');
+    try {
+      await request(`/exams/schedules/${id}`, { method: 'DELETE' });
+      setSuccess('Exam schedule removed.');
       await reload();
     } catch (err) { setError(err.message); }
   }
@@ -455,7 +478,19 @@ export function AoExamsPage() {
               <div className="field"><label>Start Time</label><input type="time" value={exStart} onChange={(e) => setExStart(e.target.value)} required /></div>
               <div className="field"><label>End Time</label><input type="time" value={exEnd} onChange={(e) => setExEnd(e.target.value)} required /></div>
             </div>
-            <button type="submit" className="button button-primary button-sm">Schedule Exam →</button>
+            <div className="form-actions">
+              <button type="button" className="button button-secondary button-sm" onClick={findFreeHalls}>Find Free Exam Halls</button>
+              <button type="submit" className="button button-primary button-sm">Schedule Exam →</button>
+            </div>
+            {freeRooms.length > 0 && (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 8 }}>
+                {freeRooms.map((r) => (
+                  <button type="button" key={r.code} className="button button-secondary button-sm" onClick={() => setExRoom(r.code)}>
+                    {r.code} ({r.capacity} seats)
+                  </button>
+                ))}
+              </div>
+            )}
           </form>
           <section className="panel data-panel">
             <div className="panel-heading"><div><span className="eyebrow">TIMETABLE</span><h2>Scheduled Exams</h2></div></div>
@@ -464,7 +499,9 @@ export function AoExamsPage() {
               { key: 'startTime', label: 'FROM' }, { key: 'endTime', label: 'TO' },
               { key: 'courseCode', label: 'CODE' }, { key: 'courseName', label: 'COURSE' },
               { key: 'roomCode', label: 'ROOM' },
-            ]} rows={schedules} />
+            ]} rows={schedules} actions={(s) => (
+              <button type="button" className="button button-danger button-sm" onClick={() => deleteExamSchedule(s.id)}>Remove</button>
+            )} />
           </section>
         </>
       )}
