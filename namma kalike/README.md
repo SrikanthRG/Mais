@@ -34,11 +34,11 @@ docker compose up --build -d
 docker compose exec api node backend/server.js create-admin ADM001 "Portal Administrator" "use-a-unique-password-here"
 ```
 
-Public student registration (`/register`) and role-based authentication (`/login`) are integrated directly into the portal and stored in SQLite.
+Public information inquiries (`/request-information`) and role-based authentication (`/login`) are integrated directly into the portal and stored in SQLite.
 
 ## Portal architecture
 
-The React SPA serves the public landing page (`/`), student registration (`/register`), login (`/login`), and role-based workspaces for Students, Lecturers, and Administrators — including dashboards, curriculum, elective choices, registrations, timetable, attendance, marks, feedback, support requests, staff leave requests, files, profile/password management, account administration, and institutional settings (`GET/PATCH /api/settings`). API-managed changes are validated and persisted in SQLite; passwords are salted and hashed by the API.
+The React SPA serves the public landing page (`/`), admissions information request (`/request-information`), login (`/login`), and role-based workspaces for Students, Lecturers, and Administrators — including dashboards, curriculum, elective choices, registrations, timetable, attendance, marks, feedback, support requests, staff leave requests, files, profile/password management, account administration, and institutional settings (`GET/PATCH /api/settings`). API-managed changes are validated and persisted in SQLite; passwords are salted and hashed by the API.
 
 ### Academic database entities (“nodes”)
 

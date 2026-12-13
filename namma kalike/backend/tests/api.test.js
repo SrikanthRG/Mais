@@ -79,69 +79,139 @@ test('only administrators can manage lecturer attendance', async () => {
   db.close();
 });
 
-test('public course registration stores applicant details', async () => {
-  const registration = await api('/api/course-registrations', {
+test('public information inquiry stores contact, academic, program, and consent details', async () => {
+  const missingConsent = await api('/api/inquiries', {
     method: 'POST',
     body: {
-      name: 'Test Applicant',
-      qualification: "Bachelor's degree",
+      firstName: 'Test',
+      lastName: 'Applicant',
       email: 'test.applicant@example.com',
-      department: 'Informatics',
-      marksOrCgpa: '8.5 CGPA',
+      mobilePhone: '+91 98765 43210',
+      smsOptIn: true,
+      country: 'India',
+      city: 'Bengaluru',
+      postalCode: '560001',
+      currentSchool: 'National Public School',
+      qualification: 'Grade 12',
+      graduationYear: 2027,
+      studentType: 'First-year undergraduate',
+      degreeLevel: "Bachelor's",
+      academicAreas: ['Informatics'],
+      intendedMajor: 'Artificial Intelligence',
+      preferredStartTerm: 'Fall 2027',
+      studyMode: 'On-campus',
+      referralSource: 'Search engine (Google, Bing, etc.)',
+      questions: 'Are merit scholarships available?',
+      privacyConsent: false,
     },
   });
-  assert.equal(registration.status, 201);
-  assert.ok(registration.result.id);
+  assert.equal(missingConsent.status, 400);
+
+  const inquiry = await api('/api/inquiries', {
+    method: 'POST',
+    body: {
+      firstName: 'Test',
+      lastName: 'Applicant',
+      email: 'test.applicant@example.com',
+      mobilePhone: '+91 98765 43210',
+      smsOptIn: true,
+      country: 'India',
+      city: 'Bengaluru',
+      postalCode: '560001',
+      currentSchool: 'National Public School',
+      qualification: 'Grade 12',
+      graduationYear: 2027,
+      studentType: 'First-year undergraduate',
+      degreeLevel: "Bachelor's",
+      academicAreas: ['Informatics', 'Economics'],
+      intendedMajor: 'Data Systems',
+      preferredStartTerm: 'Fall 2027',
+      studyMode: 'Hybrid',
+      referralSource: 'Search engine (Google, Bing, etc.)',
+      questions: 'Are merit scholarships available?',
+      privacyConsent: true,
+    },
+  });
+  assert.equal(inquiry.status, 201);
+  assert.ok(inquiry.result.id);
 
   const Database = require('better-sqlite3');
   const db = new Database(databasePath);
   const stored = db.prepare(`
-    SELECT name, highest_qualification AS qualification, email, department,
-      marks_or_cgpa AS marksOrCgpa, status
+    SELECT name, first_name AS firstName, last_name AS lastName,
+      highest_qualification AS qualification, email, mobile_phone AS mobilePhone,
+      sms_opt_in AS smsOptIn, country, city, postal_code AS postalCode,
+      current_school AS currentSchool, graduation_year AS graduationYear,
+      student_type AS studentType, degree_level AS degreeLevel,
+      academic_areas AS academicAreas, intended_major AS intendedMajor,
+      preferred_start_term AS preferredStartTerm, study_mode AS studyMode,
+      referral_source AS referralSource, questions, privacy_consent AS privacyConsent,
+      department, status
     FROM course_registrations
     WHERE id = ?
-  `).get(registration.result.id);
+  `).get(inquiry.result.id);
   db.close();
   assert.deepEqual(stored, {
     name: 'Test Applicant',
-    qualification: "Bachelor's degree",
+    firstName: 'Test',
+    lastName: 'Applicant',
+    qualification: 'Grade 12',
     email: 'test.applicant@example.com',
+    mobilePhone: '+91 98765 43210',
+    smsOptIn: 1,
+    country: 'India',
+    city: 'Bengaluru',
+    postalCode: '560001',
+    currentSchool: 'National Public School',
+    graduationYear: 2027,
+    studentType: 'First-year undergraduate',
+    degreeLevel: "Bachelor's",
+    academicAreas: JSON.stringify(['Informatics', 'Economics']),
+    intendedMajor: 'Data Systems',
+    preferredStartTerm: 'Fall 2027',
+    studyMode: 'Hybrid',
+    referralSource: 'Search engine (Google, Bing, etc.)',
+    questions: 'Are merit scholarships available?',
+    privacyConsent: 1,
     department: 'Informatics',
-    marksOrCgpa: '8.5 CGPA',
     status: 'Pending',
   });
 
-  const publicList = await api('/api/course-registrations');
+  const publicList = await api('/api/inquiries');
   assert.equal(publicList.status, 401);
 
   const adminLogin = await api('/api/auth/login', {
     method: 'POST',
     body: { identifier: 'ADMIN001', password: 'admin123' },
   });
-  const adminRequests = await api('/api/course-registrations', {
+  const adminRequests = await api('/api/inquiries', {
     token: adminLogin.result.token,
   });
   assert.equal(adminRequests.status, 200);
-  assert.ok(adminRequests.result.some((request) => request.id === registration.result.id));
+  const fetched = adminRequests.result.find((request) => request.id === inquiry.result.id);
+  assert.ok(fetched);
+  assert.equal(fetched.smsOptIn, true);
+  assert.equal(fetched.privacyConsent, true);
+  assert.deepEqual(fetched.academicAreas, ['Informatics', 'Economics']);
 
-  const approved = await api(`/api/course-registrations/${registration.result.id}`, {
+  const reviewed = await api(`/api/inquiries/${inquiry.result.id}`, {
     token: adminLogin.result.token,
     method: 'PATCH',
-    body: { status: 'Approved' },
+    body: { status: 'Reviewed' },
   });
-  assert.equal(approved.status, 200);
-  assert.equal(approved.result.status, 'Approved');
+  assert.equal(reviewed.status, 200);
+  assert.equal(reviewed.result.status, 'Reviewed');
 
   const studentLogin = await api('/api/auth/login', {
     method: 'POST',
     body: { identifier: '4NK25IM002', password: 'student123' },
   });
-  const studentList = await api('/api/course-registrations', {
+  const studentList = await api('/api/inquiries', {
     token: studentLogin.result.token,
   });
   assert.equal(studentList.status, 403);
 
-  const deleted = await api(`/api/course-registrations/${registration.result.id}`, {
+  const deleted = await api(`/api/inquiries/${inquiry.result.id}`, {
     token: adminLogin.result.token,
     method: 'DELETE',
   });

@@ -9,10 +9,7 @@ RUN apt-get update \
 COPY backend/package.json ./backend/package.json
 RUN npm install --prefix backend --omit=dev
 
-COPY backend/curriculum-data.js ./backend/curriculum-data.js
-COPY backend/server.js ./backend/server.js
-COPY backend/demo-accounts.js ./backend/demo-accounts.js
-COPY backend/tests ./backend/tests
+COPY backend ./backend
 
 ENV NODE_ENV=production
 EXPOSE 3000
