@@ -1,21 +1,24 @@
-# Namma Kalike
+# Namma Kalike — School Portal
 
-Namma Kalike is a unified academic portal powered by a React/Vite single-page frontend, a Node.js/Express API, and persistent SQLite storage.
+A clean, lightweight academic portal for **Students**, **Lecturers**, and **Administrators** with dual **PostgreSQL / SQLite** database support for reliable local and external deployment.
 
-## Run with Docker
+## Features
 
-Install Docker Desktop, then from the project directory run for local testing:
+- **Role portals**: Student, Lecturer, and Administrator workspaces with clean original Namma Kalike styling.
+- **Core academics**: Curriculum & electives (2 per semester), course registrations, timetable (list & weekly grid toggle, `08:00–14:00` conflict check), attendance with per-subject `<75%` warnings, marks & grade report PDF, and student advising roster.
+- **School essentials**: Notice board (pinned/priority notices), shared school calendar (Month & Agenda views + `.ics` export), exam schedules (room clash detection + Hall Ticket PDF), simple semester fee ledger (`₹` INR + Receipt PDF), and weekly course materials with downloadable Syllabus PDF.
+- **Administration**: Public course registration / inquiry review, account CRUD, lecturer course assignments, password reset, elective window toggle, and portal branding/announcement settings.
+
+## Local Startup (SQLite Default)
 
 ```powershell
-$env:JWT_SECRET = "replace-this-with-a-long-random-secret"
 docker compose up --build -d
 ```
 
-Open the portal at <http://localhost:5173>. The API health check is at <http://localhost:3000/api/health>.
+- Frontend: `http://localhost:5173`
+- Backend API: `http://localhost:3000/api/health`
 
-SQLite is stored in the `sqlite-data` Docker volume. The curriculum catalog (`backend/curriculum-data.js`) is imported into SQLite on startup across Bachelor’s and Master’s programs and all four faculties, with automatic idempotent deduplication across academic and service records. Demo-account seeding is idempotent and creates sample cohorts in each faculty. With demo accounts enabled, every curriculum subject is assigned to an active lecturer from the same faculty, with subjects distributed to keep lecturer workloads balanced.
-
-For local testing, use one of these demo accounts:
+### Demo Accounts (local testing only)
 
 | Role | Portal ID | Password |
 | --- | --- | --- |
@@ -23,61 +26,51 @@ For local testing, use one of these demo accounts:
 | Lecturer | `BLEC001` or `MLEC001` | `lecturer123` |
 | Admin | `ADMIN001` | `admin123` |
 
-The historical student accounts (`2NK26` and `4NK26` IDs) use `stu@1234`; demo student suffixes are `002`–`010` for Informatics and `002`–`011` for the other faculties. The 39 faculty lecturers (`IM-LEC-002`–`010`, `MC-LEC-001`–`010`, `AU-LEC-001`–`010`, and `EC-LEC-001`–`010`) use `lec@1234`. All demo passwords are for local testing only.
+## External Deployment & SQL Fix
 
-For production, do not use the local-testing startup above. Set a strong `JWT_SECRET` and disable demo seeding before the first start, then create the first administrator with a unique ID, name, and password of at least 12 characters:
+Previous SQLite-only deployments failed externally because cloud hosts wipe local disk on restart, reject WAL `-shm` files on network mounts, lock under concurrent requests, or expect a managed PostgreSQL `DATABASE_URL`.
 
-```powershell
-$env:JWT_SECRET = "replace-this-with-a-long-random-secret"
-$env:SEED_DEMO_ACCOUNTS = "false"
-docker compose up --build -d
-docker compose exec api node backend/server.js create-admin ADM001 "Portal Administrator" "use-a-unique-password-here"
+This project now supports **both** cleanly via [`backend/db.js`](backend/db.js):
+
+### Option 1: External PostgreSQL (Recommended for Render, Railway, Neon, Supabase, Fly.io, Cloud Run)
+Set `DATABASE_URL` in your host's environment variables (see [`backend/.env.example`](backend/.env.example)):
+
+```env
+DATABASE_URL=postgresql://user:password@host:5432/namma_kalike?sslmode=require
+JWT_SECRET=your-long-random-secret-at-least-32-chars
+SEED_DEMO_ACCOUNTS=false
+CORS_ORIGIN=https://your-frontend-domain.example
 ```
 
-Public information inquiries (`/request-information`) and role-based authentication (`/login`) are integrated directly into the portal and stored in SQLite.
+- Uses pure-JS `pg` (no native SQLite C++ build required when connecting to Postgres).
+- Automatically enables TLS for remote hosts, retries cold connections, creates schema tables, and shuts down cleanly on `SIGTERM`/`SIGINT`.
+- Run with Docker PostgreSQL locally using:
+  ```powershell
+  docker compose -f compose.yaml -f compose.postgres.yaml up --build -d
+  ```
 
-## Portal architecture
+### Option 2: SQLite on Persistent Disk
+Leave `DATABASE_URL` unset and mount a persistent disk to `DATABASE_PATH`:
+- Enables `busy_timeout = 5000` to prevent `SQLITE_BUSY` lock errors.
+- Uses `SQLITE_JOURNAL_MODE=WAL` by default and automatically falls back to `DELETE` mode on restricted/NFS/FUSE mounts.
+- Checkpoints WAL cleanly during graceful shutdown.
 
-The React SPA serves the public landing page (`/`), admissions information request (`/request-information`), login (`/login`), and role-based workspaces for Students, Lecturers, and Administrators — including dashboards, curriculum, elective choices, registrations, timetable, attendance, marks, feedback, support requests, staff leave requests, files, profile/password management, account administration, and institutional settings (`GET/PATCH /api/settings`). API-managed changes are validated and persisted in SQLite; passwords are salted and hashed by the API.
+### Split Frontend / Backend Hosting
+When deploying the frontend separately (e.g. Vercel / Netlify) from the API (e.g. Render / Railway):
+- Set `VITE_API_URL=https://your-api-domain.example` when building the frontend.
+- Set `CORS_ORIGIN=https://your-frontend-domain.example` on the API.
 
-### Academic database entities (“nodes”)
-
-The application uses relational SQLite tables rather than a graph database. Its main entities and connections are:
-
-- **Account** (`accounts`): student, lecturer, and administrator profiles; student degree and faculty details are stored here.
-- **Course / subject** (`curriculum_courses`): each curriculum subject, including its faculty, degree level, semester, and position.
-- **Teaching assignment** (`lecturer_course_assignments`): connects one course to at most one lead lecturer. Demo seeding assigns each subject to an active lecturer from the same faculty.
-- **Course registration** (`registrations`): connects a student to a chosen course and stores the assigned lecturer, so the student–course–lecturer relationship is explicit.
-- **Elective selection** (`elective_selections`): connects a student to two chosen electives for a semester.
-- **Timetable entry** (`timetable_entries`): schedules a course for a faculty and semester and can reference a lecturer.
-- **Attendance** (`attendance`) and **mark** (`marks`): connect a student, lecturer, and course for academic records.
-- **Feedback** (`feedback`) and **file submission** (`file_submissions`): connect student accounts to their submitted records.
-- **Support ticket** (`support_tickets`): connects a requester account to a support request.
-- **Leave request** (`leave_requests`): connects a lecturer to a leave request.
-
-The administrator’s **Accounts** page retains lecturer subject assignment editing; assignments are stored in the normalized teaching-assignment table. Administrators can inspect the complete subject-to-lecturer map at `GET /api/teaching-assignments`. Course listings include the assigned lecturer, and course registrations retain the lecturer ID and name.
-
-## Services and persistence
-
-- `frontend`: Vite dev server on port `5173`, with `/api` proxied to the API service.
-- `api`: Express API on port `3000`.
-- SQLite: embedded in the API container and persisted in the named `sqlite-data` volume.
-
-## Testing
-
-Run the focused API tests in the API container:
-
+### First Production Admin Account
 ```powershell
-docker compose up --build -d
-docker compose exec api npm --prefix backend test
+docker compose exec api node backend/server.js create-admin ADM001 "Portal Administrator" "strong-password-12-chars+"
 ```
 
-Build the React frontend inside the running frontend container:
+## Verification
 
 ```powershell
-docker compose exec frontend npm run build
+# Run API tests inside the running container
+docker compose exec -T api npm --prefix backend test
+
+# Build frontend for production
+docker compose exec -T frontend npm run build
 ```
-
-The tests run against the live API and cover student login/profile access, role isolation, password verification, lecturer login without a degree assignment, elective validation, balanced demo cohorts, course-to-lecturer assignments, populated demo academic tabs, and the lecturer reference stored with course registrations. Browser localStorage is not used for authentication or academic data in the React portal or core API workflows.
-
-Stop the containers with `docker compose down`. Remove the database volume and all stored data only when intended, with `docker compose down -v`.

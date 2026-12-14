@@ -5,7 +5,11 @@ services:
       dockerfile: backend/Dockerfile
     environment:
       PORT: 3000
-      DATABASE_PATH: /data/namma-kalike.sqlite
+      DATABASE_PATH: ${DATABASE_PATH:-/data/namma-kalike.sqlite}
+      DATABASE_URL: ${DATABASE_URL:-}
+      PGSSLMODE: ${PGSSLMODE:-}
+      SQLITE_JOURNAL_MODE: ${SQLITE_JOURNAL_MODE:-WAL}
+      CORS_ORIGIN: ${CORS_ORIGIN:-}
       JWT_SECRET: ${JWT_SECRET:-local-development-secret-change-before-deploying}
       SEED_DEMO_ACCOUNTS: ${SEED_DEMO_ACCOUNTS:-true}
     ports:
@@ -23,6 +27,7 @@ services:
       context: ./frontend
     environment:
       API_PROXY_TARGET: http://api:3000
+      VITE_API_URL: ${VITE_API_URL:-}
     ports:
       - "${FRONTEND_PORT:-5173}:5173"
     depends_on:
