@@ -155,7 +155,8 @@ function App() {
 
   return (
     <Routes>
-      <Route path="/login" element={user ? <Navigate to="/" replace /> : <Login onSignIn={signIn} portalSettings={portalSettings} />} />
+      <Route path="/login/:role" element={user ? <Navigate to="/" replace /> : <Login onSignIn={signIn} portalSettings={portalSettings} />} />
+      <Route path="/login" element={<Navigate to="/" replace />} />
       <Route path="/register" element={user ? <Navigate to="/" replace /> : <RegisterPage portalSettings={portalSettings} />} />
       {user ? (
         <Route path="/" element={<Portal user={user} onSignOut={signOut} portalSettings={portalSettings} />}>
@@ -270,28 +271,27 @@ function HomePage({ portalSettings }) {
         <div className="guest-columns" id="guestPortals">
           <section className="guest-panel" aria-labelledby="guestSignInTitle">
             <h3 id="guestSignInTitle">Welcome to {universityName}</h3>
-            <p className="guest-panel-intro">Sign in with your student, lecturer, or administrator account to access courses, schedules, notices, fees, and school services.</p>
+            <p className="guest-panel-intro">Select your role under Academic portal services to sign in with your student, lecturer, or administrator account, or apply for a course below.</p>
             <div className="guest-overview-links">
-              <Link className="button button-primary" to="/login">Sign in to portal <span className="btn-arrow">→</span></Link>
               <Link className="button button-secondary" to="/register">Register for course</Link>
             </div>
           </section>
 
           <section className="guest-panel" aria-labelledby="guestPortalInfoTitle">
             <h3 id="guestPortalInfoTitle">Academic portal services</h3>
-            <p className="guest-panel-intro">Available after signing in to your university account.</p>
+            <p className="guest-panel-intro">Choose your dedicated sign-in portal below.</p>
             <div className="guest-record-list">
-              <Link className="guest-record" to="/login">
+              <Link className="guest-record" to="/login/student">
                 <span className="guest-record-main"><strong>Students</strong><span>Courses, electives, attendance alerts, fees, hall tickets, and marks</span></span>
-                <span className="guest-record-value">Sign in →</span>
+                <span className="guest-record-value">Student sign in →</span>
               </Link>
-              <Link className="guest-record" to="/login">
+              <Link className="guest-record" to="/login/lecturer">
                 <span className="guest-record-main"><strong>Lecturers</strong><span>Attendance entry, course notes, notices, grading, and leave requests</span></span>
-                <span className="guest-record-value">Sign in →</span>
+                <span className="guest-record-value">Lecturer sign in →</span>
               </Link>
-              <Link className="guest-record" to="/login">
+              <Link className="guest-record" to="/login/admin">
                 <span className="guest-record-main"><strong>Administrators</strong><span>Accounts, timetables, exam schedules, fees, approvals, and settings</span></span>
-                <span className="guest-record-value">Sign in →</span>
+                <span className="guest-record-value">Admin sign in →</span>
               </Link>
             </div>
           </section>
@@ -303,7 +303,6 @@ function HomePage({ portalSettings }) {
               <h2 id="guestProgramsTitle">Faculties &amp; degree tracks</h2>
               <p>Structured Bachelor’s (6 semesters) and Master’s (4 semesters) programs with dedicated core and elective courses.</p>
             </div>
-            <Link className="text-link" to="/login">Sign in to explore curriculum <span>→</span></Link>
           </div>
           <div className="guest-metrics">
             <article className="guest-metric">
@@ -388,7 +387,6 @@ function RegisterPage({ portalSettings }) {
             <button type="button" className="button button-secondary button-sm nav-pill-btn" onClick={() => { if (window.history.length > 1) navigate(-1); else navigate('/'); }}><span className="btn-arrow-left">←</span> Back</button>
             <Link className="button button-secondary button-sm nav-pill-btn" to="/">⌂ Home</Link>
           </div>
-          <Link className="button button-secondary button-sm nav-pill-btn" to="/login">Sign in <span className="btn-arrow">→</span></Link>
         </nav>
         <form className="register-form" onSubmit={submit}>
           <span className="eyebrow">COURSE APPLICATION</span>
@@ -437,7 +435,38 @@ function RegisterPage({ portalSettings }) {
   );
 }
 
+const LOGIN_ROLE_META = {
+  student: {
+    eyebrow: 'STUDENT PORTAL',
+    heading: 'Student sign in',
+    subtitle: 'Only student accounts can sign in here.',
+    label: 'Student ID',
+    placeholder: 'e.g. 4NK25IM001',
+    showcaseTitle: 'Your studies, connected.',
+    showcaseText: 'Courses, electives, attendance alerts, fees, hall tickets, and published marks in one place.',
+  },
+  lecturer: {
+    eyebrow: 'LECTURER PORTAL',
+    heading: 'Lecturer sign in',
+    subtitle: 'Only lecturer accounts can sign in here.',
+    label: 'Lecturer ID',
+    placeholder: 'e.g. BLEC001',
+    showcaseTitle: 'Teaching, simplified.',
+    showcaseText: 'Attendance registers, course notes, notices, assessments, and leave requests in one desk.',
+  },
+  admin: {
+    eyebrow: 'ADMINISTRATOR PORTAL',
+    heading: 'Administrator sign in',
+    subtitle: 'Only administrator accounts can sign in here.',
+    label: 'Administrator ID',
+    placeholder: 'e.g. ADMIN001',
+    showcaseTitle: 'Campus control, unified.',
+    showcaseText: 'Accounts, timetables, exam schedules, fees, approvals, and portal settings from one hub.',
+  },
+};
+
 function Login({ onSignIn, portalSettings }) {
+  const { role } = useParams();
   const navigate = useNavigate();
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
@@ -445,6 +474,11 @@ function Login({ onSignIn, portalSettings }) {
   const [submitting, setSubmitting] = useState(false);
   const [showForgotHelp, setShowForgotHelp] = useState(false);
   const universityName = portalSettings?.universityName || 'Namma Kalike';
+  const roleMeta = LOGIN_ROLE_META[role];
+
+  if (!roleMeta) {
+    return <Navigate to="/" replace />;
+  }
 
   async function submit(event) {
     event.preventDefault();
@@ -453,8 +487,12 @@ function Login({ onSignIn, portalSettings }) {
     try {
       const session = await request('/auth/login', {
         method: 'POST',
-        body: JSON.stringify({ identifier, password }),
+        body: JSON.stringify({ identifier, password, role }),
       });
+      if (session?.user?.role !== role) {
+        setError(`Only ${role} accounts can sign in through this portal.`);
+        return;
+      }
       onSignIn(session);
       navigate('/', { replace: true });
     } catch (loginError) {
@@ -469,9 +507,9 @@ function Login({ onSignIn, portalSettings }) {
       <section className="login-showcase">
         <Link className="brand brand-light" to="/"><span className="brand-mark">N</span>{universityName}</Link>
         <div className="showcase-copy">
-          <span className="eyebrow eyebrow-light">YOUR ACADEMIC HOME</span>
-          <h1>Learning, connected.</h1>
-          <p>One place for your courses, progress, and the people who help you succeed.</p>
+          <span className="eyebrow eyebrow-light">{roleMeta.eyebrow}</span>
+          <h1>{roleMeta.showcaseTitle}</h1>
+          <p>{roleMeta.showcaseText}</p>
         </div>
         <div className="showcase-note"><span>✦</span> Learn with purpose. Grow together.</div>
       </section>
@@ -484,19 +522,19 @@ function Login({ onSignIn, portalSettings }) {
           <Link className="button button-secondary button-sm nav-pill-btn" to="/register">Register for course <span className="btn-arrow">→</span></Link>
         </nav>
         <form className="login-form" onSubmit={submit}>
-          <span className="eyebrow">WELCOME BACK</span>
-          <h2>Sign in to your portal</h2>
-          <p className="muted">Use your portal ID to continue.</p>
-          <label htmlFor="identifier">Portal ID</label>
-          <input id="identifier" autoComplete="username" value={identifier} onChange={(e) => setIdentifier(e.target.value)} placeholder="Enter your ID" required />
+          <span className="eyebrow">{roleMeta.eyebrow}</span>
+          <h2>{roleMeta.heading}</h2>
+          <p className="muted">{roleMeta.subtitle}</p>
+          <label htmlFor="identifier">{roleMeta.label}</label>
+          <input id="identifier" autoComplete="username" value={identifier} onChange={(e) => setIdentifier(e.target.value)} placeholder={roleMeta.placeholder} required />
           <label htmlFor="password">Password</label>
           <input id="password" type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Enter your password" required />
           {error && <p className="form-error" role="alert">{error}</p>}
           <button className={submitting ? 'button button-primary login-submit is-loading' : 'button button-primary login-submit'} disabled={submitting}>
-            {submitting ? 'Signing in…' : 'Sign in'} <span className="btn-arrow">→</span>
+            {submitting ? 'Signing in…' : `Sign in as ${role}`} <span className="btn-arrow">→</span>
           </button>
           <div className="account-help">
-            <p>Accounts are issued by your university, or prospective applicants can submit a course registration.</p>
+            <p>Wrong portal? Return <Link to="/" style={{ textDecoration: 'underline', fontWeight: 700 }}>home</Link> to choose another role under Academic portal services.</p>
             <button type="button" className="text-link-button" onClick={() => setShowForgotHelp((open) => !open)}>
               {showForgotHelp ? 'Hide sign-in help' : 'Forgot password?'}
             </button>
