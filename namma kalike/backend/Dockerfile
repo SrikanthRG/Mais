@@ -11,11 +11,13 @@ RUN apt-get update \
 COPY backend/package.json ./backend/package.json
 RUN npm install --prefix backend --omit=dev
 
-COPY backend ./backend
+COPY --chown=node:node backend ./backend
 
-RUN mkdir -p /data
+RUN mkdir -p /data /app/backend/data \
+  && chown -R node:node /data /app/backend/data
 
 ENV NODE_ENV=production
 EXPOSE 3000
+USER node
 
 CMD ["node", "backend/server.js"]

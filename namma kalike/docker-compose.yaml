@@ -10,12 +10,13 @@ services:
       PGSSLMODE: ${PGSSLMODE:-}
       SQLITE_JOURNAL_MODE: ${SQLITE_JOURNAL_MODE:-WAL}
       CORS_ORIGIN: ${CORS_ORIGIN:-}
-      JWT_SECRET: ${JWT_SECRET:-local-development-secret-change-before-deploying}
-      SEED_DEMO_ACCOUNTS: ${SEED_DEMO_ACCOUNTS:-true}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
+      SEED_DEMO_ACCOUNTS: ${SEED_DEMO_ACCOUNTS:-false}
     ports:
-      - "${API_PORT:-3000}:3000"
+      - "127.0.0.1:${API_PORT:-3000}:3000"
     volumes:
       - sqlite-data:/data
+    restart: unless-stopped
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 10s
@@ -25,14 +26,19 @@ services:
   frontend:
     build:
       context: ./frontend
-    environment:
-      API_PROXY_TARGET: http://api:3000
-      VITE_API_URL: ${VITE_API_URL:-}
+      args:
+        VITE_API_URL: ${VITE_API_URL:-}
     ports:
-      - "${FRONTEND_PORT:-5173}:5173"
+      - "${FRONTEND_PORT:-8080}:80"
+    restart: unless-stopped
     depends_on:
       api:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
 
 volumes:
   sqlite-data:

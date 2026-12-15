@@ -9,16 +9,34 @@ A clean, lightweight academic portal for **Students**, **Lecturers**, and **Admi
 - **School essentials**: Notice board (pinned/priority notices), shared school calendar (Month & Agenda views + `.ics` export), exam schedules (room clash detection + Hall Ticket PDF), simple semester fee ledger (`₹` INR + Receipt PDF), and weekly course materials with downloadable Syllabus PDF.
 - **Administration**: Public course registration / inquiry review, account CRUD, lecturer course assignments, password reset, elective window toggle, and portal branding/announcement settings.
 
-## Local Startup (SQLite Default)
+## Docker Compose (SQLite Default)
+
+Copy `.env.example` to `.env`, replace `JWT_SECRET` with a strong random value, then start the application:
 
 ```powershell
+Copy-Item .env.example .env
+```
+
+Edit `.env`, then run:
+
+```shell
 docker compose up --build -d
 ```
 
-- Frontend: `http://localhost:5173`
+- Frontend: `http://localhost:8080`
 - Backend API: `http://localhost:3000/api/health`
 
+The frontend is built as a production static site and served by Nginx. SQLite data persists in the `sqlite-data` Docker volume. The API port is bound to localhost; browser API requests are proxied through the frontend.
+
+Create the first administrator:
+
+```shell
+docker compose exec api node backend/server.js create-admin ADM001 "Portal Administrator" "strong-password-12-chars+"
+```
+
 ### Demo Accounts (local testing only)
+
+Set `SEED_DEMO_ACCOUNTS=true` in `.env` before starting the application to create these accounts:
 
 | Role | Portal ID | Password |
 | --- | --- | --- |
@@ -28,7 +46,13 @@ docker compose up --build -d
 
 ## External Deployment & SQL Fix
 
-Previous SQLite-only deployments failed externally because cloud hosts wipe local disk on restart, reject WAL `-shm` files on network mounts, lock under concurrent requests, or expect a managed PostgreSQL `DATABASE_URL`.
+For a self-contained PostgreSQL deployment, set `POSTGRES_PASSWORD` in `.env` to a URL-safe value and run:
+
+```shell
+docker compose -f docker-compose.yaml -f compose.postgres.yaml up --build -d
+```
+
+PostgreSQL data persists in the `postgres-data` Docker volume. To use an external PostgreSQL database instead, set `DATABASE_URL` and `PGSSLMODE` in `.env`; do not use the bundled PostgreSQL override.
 
 This project now supports **both** cleanly via [`backend/db.js`](backend/db.js):
 
@@ -46,7 +70,7 @@ CORS_ORIGIN=https://your-frontend-domain.example
 - Automatically enables TLS for remote hosts, retries cold connections, creates schema tables, and shuts down cleanly on `SIGTERM`/`SIGINT`.
 - Run with Docker PostgreSQL locally using:
   ```powershell
-  docker compose -f compose.yaml -f compose.postgres.yaml up --build -d
+  docker compose -f docker-compose.yaml -f compose.postgres.yaml up --build -d
   ```
 
 ### Option 2: SQLite on Persistent Disk
@@ -60,17 +84,12 @@ When deploying the frontend separately (e.g. Vercel / Netlify) from the API (e.g
 - Set `VITE_API_URL=https://your-api-domain.example` when building the frontend.
 - Set `CORS_ORIGIN=https://your-frontend-domain.example` on the API.
 
-### First Production Admin Account
-```powershell
-docker compose exec api node backend/server.js create-admin ADM001 "Portal Administrator" "strong-password-12-chars+"
-```
-
 ## Verification
 
 ```powershell
 # Run API tests inside the running container
 docker compose exec -T api npm --prefix backend test
 
-# Build frontend for production
-docker compose exec -T frontend npm run build
+# Check service status
+docker compose ps
 ```
